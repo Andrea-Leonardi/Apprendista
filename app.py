@@ -257,7 +257,7 @@ with tab_demo:
         if comp.ambiguities:
             st.markdown(
                 f'<div class="ask-box"><b>Execution paused:</b> {len(comp.ambiguities)} ambiguity item(s) below '
-                f'confidence threshold (τ = 0.78). Operator confirmation required before robot moves.</div>',
+                f'confidence threshold (τ = 0.75). Operator confirmation required before robot moves.</div>',
                 unsafe_allow_html=True,
             )
             st.write("")
@@ -402,7 +402,7 @@ with tab_arch:
                 {"Component": "Prompt -> Target/Obstacle Parser (LLM + Offline NLP)", "Status": "REAL (runs locally)", "Notes": "Uses OpenAI/LM Studio if configured in .env; deterministic bilingual IT/EN fallback offline"},
                 {"Component": "Real Object Detection & Movement Tracking (YOLO11)", "Status": "REAL (GPU RTX 4070)", "Notes": "Detects real tabletop objects (bottle, cup, cell phone, mouse, book...) and tracks displacement"},
                 {"Component": "Hand Tracking (Google MediaPipe 21-pt HandLandmarker)", "Status": "REAL (offline CPU)", "Notes": "Live stream + uploaded MP4/MOV video support"},
-                {"Component": "Ambiguity Gate (softmax confidence + threshold τ=0.78)", "Status": "REAL (deterministic)", "Notes": "Inspired by KnowNo (arXiv:2307.01928)"},
+                {"Component": "Ambiguity Gate (softmax confidence + threshold τ=0.75)", "Status": "REAL (deterministic)", "Notes": "Inspired by KnowNo (arXiv:2307.01928)"},
                 {"Component": "Readable Program + KUKA KRL (.src) export", "Status": "REAL (generated per run)", "Notes": "Matches KUKA LBR iisy / Zimmer gripper conventions"},
                 {"Component": "6-DoF KUKA LBR iisy 3 R760 Physics & Collision Check (MuJoCo)", "Status": "REAL (official Apache-2.0 CAD STLs)", "Notes": "From kroshu/kuka_robot_descriptions; official joint limits & collision STLs"},
                 {"Component": "3D depth sensor (RGB-D camera) & physical KRC5 execution", "Status": "SIMULATED TODAY", "Notes": "No RGB-D camera on site -> mapped into 3D simulated cell; production swaps in 1x ~€300 RGB-D camera"},

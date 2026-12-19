@@ -169,7 +169,7 @@ def compile_demonstration(
     demo: DemoTrajectory,
     scene: WorkspaceScene,
     answers: dict[str, str] | None = None,
-    confidence_threshold: float = 0.78,
+    confidence_threshold: float = 0.75,
 ) -> CompileOutput:
     """Compile a human demonstration into ambiguities (ask-back) and/or a verified-ready RobotProgram."""
     answers = answers or {}

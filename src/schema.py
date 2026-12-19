@@ -68,7 +68,7 @@ class AmbiguityIssue(BaseModel):
         "CYCLE_MODE_UNSPECIFIED",
     ]
     confidence: float = Field(ge=0.0, le=1.0, description="Top-1 confidence score; below threshold triggers ask-back")
-    threshold: float = 0.78
+    threshold: float = 0.75
     question: str
     options: list[str]
     option_values: list[str]
