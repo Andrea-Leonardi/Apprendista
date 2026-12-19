@@ -218,8 +218,8 @@ def record_real_object_demo(
     landmarker = _create_hand_landmarker(mp_vision.RunningMode.VIDEO)
     reader = _LatestFrameReader(camera_source)
 
-    target_track: list[tuple[float, float, float, float]] = []  # (t, u, v, box_h_norm)
-    hand_track: list[tuple[float, float, float, bool]] = []    # (t, u, v, pinch_closed)
+    target_track: list[tuple[float, float, float, float, bool]] = []  # (t, u, v, box_h_norm, is_gripped)
+    hand_track: list[tuple[float, float, float, bool]] = []          # (t, u, v, is_gripped)
     dest_samples: list[tuple[float, float]] = []
     obstacle_samples: dict[str, list[tuple[float, float, float]]] = {}
     multi_target_frames = 0
@@ -229,7 +229,14 @@ def record_real_object_demo(
     last_ts_ms = -1
     frame_counter = 0
 
-    win_name = f"Apprendista YOLO11 + Hand 21-pt — Move '{intent.pick_class}' (SPACE / q to stop)"
+    # Anchor initial resting position of target object to detect grasp via real displacement!
+    anchor_samples: list[tuple[float, float]] = []
+    anchor_uv: tuple[float, float] | None = None
+    prev_obj_uv: tuple[float, float] | None = None
+    still_frames_after_move = 0
+    ever_gripped = False
+
+    win_name = "Apprendista Live - YOLO11 + Hand (SPACE or q to stop)"
     cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(win_name, 1120, 720)
     cv2.setWindowProperty(win_name, cv2.WND_PROP_TOPMOST, 1)
@@ -259,19 +266,19 @@ def record_real_object_demo(
             last_ts_ms = ts_ms
             frame_counter += 1
 
-            # 1) MediaPipe 21-pt Hand Tracking (live skeleton + pinch GRASP/RELEASE!)
+            # 1) MediaPipe 21-pt Hand Tracking (live skeleton + pinch)
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
             h_res = landmarker.detect_for_video(mp_img, ts_ms)
             hand_pinch = False
+            hand_uv: tuple[float, float] | None = None
+            hand_px: tuple[int, int] | None = None
             if h_res.hand_landmarks:
                 lms = h_res.hand_landmarks[0]
                 hand_pinch = _detect_pinch(lms)
                 hu, hv, hcx, hcy = _draw_hand_skeleton(frame, lms, hand_pinch)
-                hand_track.append((elapsed, hu, hv, hand_pinch))
-                trail_px.append((hcx, hcy, hand_pinch))
-                if len(trail_px) > 180:
-                    trail_px = trail_px[-180:]
+                hand_uv = (hu, hv)
+                hand_px = (hcx, hcy)
 
             # 2) YOLO11 Real-Object Detection on GPU
             res = model(frame, conf=0.30, verbose=False)[0]
@@ -301,20 +308,78 @@ def record_real_object_demo(
             if len(pick_candidates) >= 2:
                 multi_target_frames += 1
 
+            obj_gripped = False
+            grasp_reason = "OPEN"
+
             if pick_candidates:
                 if target_track:
-                    _, pu, pv, _ = target_track[-1]
+                    _, pu, pv, _, _ = target_track[-1]
                     chosen = min(pick_candidates, key=lambda c: math.hypot(c[1] - pu, c[2] - pv))
                 else:
                     chosen = max(pick_candidates, key=lambda c: c[0])
                 conf, u, v, bh_norm, (x1, y1, x2, y2) = chosen
-                target_track.append((elapsed, u, v, bh_norm))
+
+                # Establish resting anchor from the first 3 detections of the object
+                if anchor_uv is None:
+                    anchor_samples.append((u, v))
+                    if len(anchor_samples) >= 3:
+                        anchor_uv = (
+                            float(np.median([p[0] for p in anchor_samples])),
+                            float(np.median([p[1] for p in anchor_samples])),
+                        )
+
+                disp_from_start = math.hypot(u - anchor_uv[0], v - anchor_uv[1]) if anchor_uv else 0.0
+                step_motion = math.hypot(u - prev_obj_uv[0], v - prev_obj_uv[1]) if prev_obj_uv else 0.0
+                hand_near_obj = (hand_uv is not None) and (math.hypot(hand_uv[0] - u, hand_uv[1] - v) < 0.16)
+                prev_obj_uv = (u, v)
+
+                # Fused grasp rule: object moved beyond threshold OR hand near moving object OR pinch!
+                if disp_from_start > 0.045:
+                    if step_motion > 0.008 or hand_near_obj or hand_pinch:
+                        obj_gripped = True
+                        still_frames_after_move = 0
+                        ever_gripped = True
+                        grasp_reason = "GRIPPED (OBJ MOVING)" if not hand_pinch else "GRIPPED (PINCH+OBJ)"
+                    else:
+                        still_frames_after_move += 1
+                        if still_frames_after_move < 6:
+                            obj_gripped = True
+                            grasp_reason = "GRIPPED (SETTLING)"
+                        else:
+                            obj_gripped = False
+                            grasp_reason = "RELEASED (SETTLED)"
+                elif hand_pinch and hand_near_obj:
+                    obj_gripped = True
+                    ever_gripped = True
+                    grasp_reason = "GRIPPED (PINCH)"
+
+                target_track.append((elapsed, u, v, bh_norm, obj_gripped))
                 cx, cy = int(u * w), int(v * h)
-                if not h_res.hand_landmarks:
-                    trail_px.append((cx, cy, True))
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (240, 140, 30), 3)
-                cv2.putText(frame, f"PICK: {intent.pick_class} {conf:.2f}", (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (240, 140, 30), 2)
-                cv2.circle(frame, (cx, cy), 8, (0, 180, 255), -1)
+                trail_px.append((cx, cy, obj_gripped))
+                if len(trail_px) > 180:
+                    trail_px = trail_px[-180:]
+
+                box_col = (0, 140, 255) if obj_gripped else (240, 170, 30)
+                lbl = f"GRIPPED: {intent.pick_class}" if obj_gripped else f"PICK: {intent.pick_class} {conf:.2f}"
+                cv2.rectangle(frame, (x1, y1), (x2, y2), box_col, 3)
+                cv2.putText(frame, lbl, (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, box_col, 2)
+                cv2.circle(frame, (cx, cy), 8, box_col, -1)
+            elif hand_uv is not None:
+                # Object temporarily occluded by hand while carrying -> keep tracking hand!
+                if ever_gripped and still_frames_after_move < 6:
+                    obj_gripped = True
+                    grasp_reason = "GRIPPED (HAND CARRY)"
+                elif hand_pinch:
+                    obj_gripped = True
+                    ever_gripped = True
+                    grasp_reason = "GRIPPED (PINCH)"
+                if hand_px is not None:
+                    trail_px.append((hand_px[0], hand_px[1], obj_gripped))
+                    if len(trail_px) > 180:
+                        trail_px = trail_px[-180:]
+
+            if hand_uv is not None:
+                hand_track.append((elapsed, hand_uv[0], hand_uv[1], obj_gripped or hand_pinch))
 
             for i in range(1, len(trail_px)):
                 p0, p1 = trail_px[i - 1], trail_px[i]
@@ -323,14 +388,14 @@ def record_real_object_demo(
 
             # Top HUD
             cv2.rectangle(frame, (0, 0), (w, 58), (15, 18, 24), -1)
-            h_lbl = "GRASP" if hand_pinch else ("HAND OK" if h_res.hand_landmarks else "NO HAND")
+            hud_col = (0, 165, 255) if obj_gripped else (80, 235, 120)
             cv2.putText(
                 frame,
-                f"YOLO11+HAND {elapsed:.1f}s | {h_lbl} | obj={len(target_track)} hand={len(hand_track)} | [SPACE/q] STOP",
+                f"LIVE {elapsed:.1f}s | {grasp_reason} | obj={len(target_track)} hand={len(hand_track)} | [SPACE/q] STOP",
                 (10, 24),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.45,
-                (80, 235, 120),
+                hud_col,
                 2,
             )
             cv2.putText(
@@ -366,19 +431,20 @@ def record_real_object_demo(
             f"Could not track '{intent.pick_class}' or hand in enough frames. Keep object and hand visible."
         )
 
-    # Prefer rich hand trajectory (with real pinch GRASP/RELEASE) when available; anchor object positions via YOLO11!
+    # Prefer the real tracked object trajectory with fused displacement-based GRASP/RELEASE!
     waypoints: list[HandWaypoint] = []
-    if len(hand_track) >= 4:
-        for t_s, u, v, pinched in hand_track:
+    if len(target_track) >= 4:
+        for t_s, u, v, _, gripped in target_track:
             rx, ry, rz = _uv_to_bench_xyz(u, v)
-            waypoints.append(HandWaypoint(t=round(t_s, 2), x=rx, y=ry, z=rz, pinch_closed=pinched))
+            waypoints.append(HandWaypoint(t=round(t_s, 2), x=rx, y=ry, z=rz, pinch_closed=gripped))
     else:
-        n = len(target_track)
-        for idx, (t_s, u, v, _) in enumerate(target_track):
+        for t_s, u, v, gripped in hand_track:
             rx, ry, rz = _uv_to_bench_xyz(u, v)
-            waypoints.append(HandWaypoint(t=round(t_s, 2), x=rx, y=ry, z=rz, pinch_closed=(0 < idx < n - 1)))
+            waypoints.append(HandWaypoint(t=round(t_s, 2), x=rx, y=ry, z=rz, pinch_closed=gripped))
 
-    if target_track:
+    if anchor_uv is not None:
+        start_x, start_y, _ = _uv_to_bench_xyz(anchor_uv[0], anchor_uv[1])
+    elif target_track:
         start_x, start_y, _ = _uv_to_bench_xyz(target_track[0][1], target_track[0][2])
     else:
         start_x, start_y = waypoints[0].x, waypoints[0].y

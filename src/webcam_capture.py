@@ -303,7 +303,7 @@ def record_webcam_demo(
     max_s = duration_s if duration_s is not None else 300.0
     frame_counter = 0
 
-    win_name = "Apprendista — Live Hand Tracking (SPACE / q to stop)"
+    win_name = "Apprendista Live - Hand Tracking (SPACE or q to stop)"
     cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(win_name, 1120, 720)
     cv2.setWindowProperty(win_name, cv2.WND_PROP_TOPMOST, 1)
