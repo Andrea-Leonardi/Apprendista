@@ -97,9 +97,64 @@ class PromptIntent:
     raw_prompt: str
     pick_class: str
     place_class: str | None = None
+    place_color: str | None = None  # 'red', 'blue', 'green', 'yellow' when named in prompt
     avoid_classes: list[str] = field(default_factory=list)
     fragile: bool = False
     parser_source: str = "offline_nlp"
+
+
+def _extract_color_hint(text: str) -> str | None:
+    t = text.lower()
+    if any(w in t for w in ("red", "rosso", "rossa")):
+        return "red"
+    if any(w in t for w in ("blue", "blu")):
+        return "blue"
+    if any(w in t for w in ("green", "verde")):
+        return "green"
+    if any(w in t for w in ("yellow", "giallo", "gialla")):
+        return "yellow"
+    return None
+
+
+def _detect_color_blob(frame_bgr: np.ndarray, color_name: str) -> tuple[float, float, float, tuple[int, int, int, int]] | None:
+    """OpenCV HSV color-guided fallback detector for colored tabletop targets (e.g. 'red book')."""
+    h, w = frame_bgr.shape[:2]
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+
+    if color_name == "red":
+        m1 = cv2.inRange(hsv, np.array([0, 95, 60]), np.array([11, 255, 255]))
+        m2 = cv2.inRange(hsv, np.array([166, 95, 60]), np.array([180, 255, 255]))
+        mask = cv2.bitwise_or(m1, m2)
+    elif color_name == "blue":
+        mask = cv2.inRange(hsv, np.array([98, 90, 55]), np.array([132, 255, 255]))
+    elif color_name == "green":
+        mask = cv2.inRange(hsv, np.array([38, 75, 55]), np.array([86, 255, 255]))
+    elif color_name == "yellow":
+        mask = cv2.inRange(hsv, np.array([18, 95, 75]), np.array([36, 255, 255]))
+    else:
+        return None
+
+    kernel = np.ones((7, 7), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+
+    best = None
+    best_area = 0.0
+    frame_area = float(w * h)
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        ratio = area / frame_area
+        if 0.012 <= ratio <= 0.40 and area > best_area:
+            x, y, bw, bh = cv2.boundingRect(cnt)
+            best_area = area
+            u = (x + bw * 0.5) / float(w)
+            v = (y + bh * 0.5) / float(h)
+            best = (u, v, bh / float(h), (x, y, x + bw, y + bh))
+    return best
 
 
 def parse_prompt_for_objects(prompt: str) -> PromptIntent:
@@ -175,10 +230,12 @@ def parse_prompt_for_objects(prompt: str) -> PromptIntent:
             avoid_classes.append(cls_name)
 
     fragile = any(w in text for w in ("fragil", "vetro", "glass", "vial", "fial", "piano", "slow", "gentle"))
+    place_color = _extract_color_hint(text)
     return PromptIntent(
         raw_prompt=prompt,
         pick_class=pick_class,
         place_class=place_class,
+        place_color=place_color,
         avoid_classes=avoid_classes,
         fragile=fragile,
         parser_source="offline_nlp",
@@ -314,9 +371,10 @@ def record_real_object_demo(
                 hand_uv = (hu, hv)
                 hand_px = (hcx, hcy)
 
-            # 2) YOLO11 Real-Object Detection on GPU (filtered by confidence & tabletop box size to stop artifacts!)
-            res = model(frame, conf=0.28, iou=0.50, verbose=False)[0]
+            # 2) YOLO11 Real-Object Detection on GPU (lower threshold 0.15 only for explicit place_class)
+            res = model(frame, conf=0.15, iou=0.50, verbose=False)[0]
             pick_candidates: list[tuple[float, float, float, float, tuple[int, int, int, int]]] = []
+            dest_found_this_frame = False
 
             for box in res.boxes:
                 cls_name = model.names[int(box.cls[0])]
@@ -333,18 +391,38 @@ def record_real_object_demo(
                 v = (y1 + y2) / (2.0 * h)
                 bh_norm = (y2 - y1) / float(h)
 
-                if cls_name == intent.pick_class:
+                if cls_name == intent.pick_class and conf >= 0.25:
                     pick_candidates.append((conf, u, v, bh_norm, (x1, y1, x2, y2)))
                     all_scene_samples.append((cls_name, u, v, bh_norm))
-                elif intent.place_class and cls_name == intent.place_class:
+                elif intent.place_class and cls_name == intent.place_class and conf >= 0.15:
+                    dest_found_this_frame = True
                     dest_samples.append((u, v))
                     all_scene_samples.append((cls_name, u, v, bh_norm))
                     cv2.rectangle(frame, (x1, y1), (x2, y2), (60, 220, 95), 3)
                     cv2.putText(frame, f"DEST: {cls_name} {conf:.2f}", (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (60, 220, 95), 2)
-                elif conf >= 0.42 or cls_name in intent.avoid_classes:
+                elif conf >= 0.42 or (cls_name in intent.avoid_classes and conf >= 0.28):
                     all_scene_samples.append((cls_name, u, v, bh_norm))
                     cv2.rectangle(frame, (x1, y1), (x2, y2), (50, 60, 240), 2)
                     cv2.putText(frame, f"OBJ: {cls_name} {conf:.2f}", (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (50, 60, 240), 2)
+
+            # 2b) Prompt-Guided HSV Color Fallback (e.g. catches a flat 'red book' even if YOLO misses it!)
+            if not dest_found_this_frame and intent.place_color:
+                blob = _detect_color_blob(frame, intent.place_color)
+                if blob is not None:
+                    bu, bv, bhn, (bx1, by1, bx2, by2) = blob
+                    dest_samples.append((bu, bv))
+                    lbl_cls = intent.place_class or f"{intent.place_color}_target"
+                    all_scene_samples.append((lbl_cls, bu, bv, bhn))
+                    cv2.rectangle(frame, (bx1, by1), (bx2, by2), (60, 235, 110), 3)
+                    cv2.putText(
+                        frame,
+                        f"DEST: {intent.place_color} {lbl_cls} (color)",
+                        (bx1, max(20, by1 - 8)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.52,
+                        (60, 235, 110),
+                        2,
+                    )
 
             if len(pick_candidates) >= 2:
                 multi_target_frames += 1
