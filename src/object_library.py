@@ -222,5 +222,5 @@ def render_object_geoms_xml(o: WorkspaceObject, prefix: str = "", include_collis
     return col_geom + (
         f'      <geom name="{name_base}_gen" type="cylinder" pos="0 0 0" '
         f'size="{o.radius * 0.72:.3f} {o.height * 0.5:.3f}" rgba="{r:.2f} {g:.2f} {b:.2f} 1" '
-        f'specular="0.4" contype="0" conaffinity="0"/>'
+        f'contype="0" conaffinity="0"/>'
     )

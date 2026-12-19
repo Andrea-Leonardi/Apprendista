@@ -449,11 +449,9 @@ def record_real_object_demo(
 
                 if cls_name == intent.pick_class and conf >= 0.25:
                     pick_candidates.append((conf, u, v, bh_norm, (x1, y1, x2, y2)))
-                    all_scene_samples.append((cls_name, u, v, bh_norm))
                 elif intent.place_class and cls_name == intent.place_class and conf >= 0.15:
                     dest_found_this_frame = True
                     dest_samples.append((u, v))
-                    all_scene_samples.append((cls_name, u, v, bh_norm))
                     cv2.rectangle(frame, (x1, y1), (x2, y2), (60, 220, 95), 3)
                     cv2.putText(frame, f"DEST: {cls_name} {conf:.2f}", (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (60, 220, 95), 2)
                 elif conf >= 0.42 or (cls_name in intent.avoid_classes and conf >= 0.28):
@@ -470,13 +468,11 @@ def record_real_object_demo(
                         if intent.pick_color is None:
                             intent.pick_color = detected_hl_col
                         pick_candidates.append((0.88, hu2, hv2, hh2, hbox))
-                        all_scene_samples.append((intent.pick_class, hu2, hv2, hh2))
                 elif intent.pick_color:
                     pb = _detect_color_blob(frame, intent.pick_color, min_ratio=0.004, max_ratio=0.25)
                     if pb is not None:
                         pu2, pv2, ph2, pbox = pb
                         pick_candidates.append((0.85, pu2, pv2, ph2, pbox))
-                        all_scene_samples.append((intent.pick_class, pu2, pv2, ph2))
 
             # 2c) Prompt-Guided HSV Color Fallback for DEST target (e.g. catches a flat 'red book'!)
             if not dest_found_this_frame and intent.place_color:
@@ -485,7 +481,6 @@ def record_real_object_demo(
                     bu, bv, bhn, (bx1, by1, bx2, by2) = blob
                     dest_samples.append((bu, bv))
                     lbl_cls = intent.place_class or f"{intent.place_color}_target"
-                    all_scene_samples.append((lbl_cls, bu, bv, bhn))
                     cv2.rectangle(frame, (bx1, by1), (bx2, by2), (60, 235, 110), 3)
                     cv2.putText(
                         frame,
