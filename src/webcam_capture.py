@@ -287,24 +287,28 @@ def record_webcam_demo(
     rotate_180: bool = False,
     annotated_out_path: Path | None = None,
 ) -> tuple[DemoTrajectory, str | None]:
-    """Two-phase zero-lag live capture:
-    1) Record smooth live stream with lightweight AR overlay (NO MediaPipe during preview -> zero lag!)
-    2) After SPACE / q, run MediaPipe 21-pt HandLandmarker offline on the captured clip (~2s).
+    """Live continuous capture with REAL-TIME MediaPipe 21-pt skeleton + AR overlay.
+
+    Uses _LatestFrameReader background thread to drain stale network frames.
     """
     scene = scene or default_sme_scene()
     reader = _LatestFrameReader(camera_source)
+    landmarker = _create_hand_landmarker(mp_vision.RunningMode.VIDEO)
 
-    raw_frames_bgr: list[tuple[float, np.ndarray]] = []
+    waypoints: list[HandWaypoint] = []
+    trail_px: list[tuple[int, int, bool]] = []
+    frames_rgb: list[np.ndarray] = []
     t0 = time.time()
+    last_ts_ms = -1
     max_s = duration_s if duration_s is not None else 300.0
+    frame_counter = 0
 
-    win_name = "Apprendista — Live Record (SPACE / q to finish)"
+    win_name = "Apprendista — Live Hand Tracking (SPACE / q to stop)"
     cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(win_name, 1120, 720)
     cv2.setWindowProperty(win_name, cv2.WND_PROP_TOPMOST, 1)
 
     try:
-        last_saved_t = -1.0
         while True:
             frame = reader.read_latest()
             if frame is None:
@@ -325,33 +329,40 @@ def record_webcam_demo(
                 h, w = frame.shape[:2]
 
             elapsed = time.time() - t0
-            # Sample ~15 FPS of raw clean frames (plenty for smooth hand tracking, zero RAM bloat)
-            if elapsed - last_saved_t >= 0.065 and len(raw_frames_bgr) < 900:
-                raw_frames_bgr.append((elapsed, frame.copy()))
-                last_saved_t = elapsed
+            ts_ms = max(last_ts_ms + 1, int(elapsed * 1000.0))
+            last_ts_ms = ts_ms
+            frame_counter += 1
 
-            # Lightweight AR overlay only — ZERO ML inference during live recording!
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            res = landmarker.detect_for_video(mp_img, ts_ms)
+
             _draw_ar_bench_overlay(frame, scene)
+
+            pinch_closed = False
+            if res.hand_landmarks:
+                lms = res.hand_landmarks[0]
+                pinch_closed = _detect_pinch(lms)
+                u_norm, v_norm, cx, cy = _draw_hand_skeleton(frame, lms, pinch_closed)
+                trail_px.append((cx, cy, pinch_closed))
+                if len(trail_px) > 180:
+                    trail_px = trail_px[-180:]
+                rx, ry, rz = _cam_uv_to_robot_xyz(u_norm, v_norm, scene)
+                waypoints.append(HandWaypoint(t=round(elapsed, 2), x=rx, y=ry, z=rz, pinch_closed=pinch_closed))
+
+            for i in range(1, len(trail_px)):
+                p0, p1 = trail_px[i - 1], trail_px[i]
+                col = (0, 140, 255) if p1[2] else (60, 235, 120)
+                cv2.line(frame, (p0[0], p0[1]), (p1[0], p1[1]), col, 3)
+
             cv2.rectangle(frame, (0, 0), (w, 56), (15, 18, 24), -1)
-            cv2.putText(
-                frame,
-                f"LIVE REC {elapsed:.1f}s (ZERO-LAG) | frames={len(raw_frames_bgr)} | [SPACE / q] STOP & ANALYZE",
-                (10, 23),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.46,
-                (80, 235, 120),
-                2,
-            )
-            cv2.putText(
-                frame,
-                "Pinch on BLUE VIAL / STEEL -> lift above SAFE LIFT LINE -> open on GREEN/YELLOW",
-                (10, 45),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.38,
-                (225, 230, 235),
-                1,
-            )
+            state = "GRASP (PINCH)" if pinch_closed else ("HAND OK" if res.hand_landmarks else "NO HAND")
+            cv2.putText(frame, f"LIVE {elapsed:.1f}s | {state} | pts={len(waypoints)} | [SPACE / q] STOP", (10, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (80, 235, 120), 2)
+            cv2.putText(frame, "Pinch on BLUE VIAL / STEEL -> lift above SAFE LIFT LINE -> open on GREEN/YELLOW", (10, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (225, 230, 235), 1)
             cv2.imshow(win_name, frame)
+
+            if annotated_out_path is not None and frame_counter % 2 == 0 and len(frames_rgb) < 450:
+                frames_rgb.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
 
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), ord(" "), 27) or elapsed >= max_s:
@@ -359,66 +370,22 @@ def record_webcam_demo(
     finally:
         reader.close()
         cv2.destroyAllWindows()
-
-    if len(raw_frames_bgr) < 4:
-        raise RuntimeError("Recording too short (<4 frames). Record at least 1–2 seconds before stopping.")
-
-    # --- Phase 2: Fast offline MediaPipe 21-pt HandLandmarker pass ---
-    landmarker = _create_hand_landmarker(mp_vision.RunningMode.VIDEO)
-    waypoints: list[HandWaypoint] = []
-    trail_px: list[tuple[int, int, bool]] = []
-    frames_rgb: list[np.ndarray] = []
-    last_ts_ms = -1
-
-    try:
-        for t_sec, raw_bgr in raw_frames_bgr:
-            ts_ms = max(last_ts_ms + 1, int(t_sec * 1000.0))
-            last_ts_ms = ts_ms
-            rgb = cv2.cvtColor(raw_bgr, cv2.COLOR_BGR2RGB)
-            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-            res = landmarker.detect_for_video(mp_img, ts_ms)
-
-            vis = raw_bgr.copy()
-            _draw_ar_bench_overlay(vis, scene)
-
-            pinch_closed = False
-            if res.hand_landmarks:
-                lms = res.hand_landmarks[0]
-                pinch_closed = _detect_pinch(lms)
-                u_norm, v_norm, cx, cy = _draw_hand_skeleton(vis, lms, pinch_closed)
-                trail_px.append((cx, cy, pinch_closed))
-                rx, ry, rz = _cam_uv_to_robot_xyz(u_norm, v_norm, scene)
-                waypoints.append(HandWaypoint(t=round(t_sec, 2), x=rx, y=ry, z=rz, pinch_closed=pinch_closed))
-
-            for i in range(1, len(trail_px)):
-                p0, p1 = trail_px[i - 1], trail_px[i]
-                col = (0, 140, 255) if p1[2] else (60, 235, 120)
-                cv2.line(vis, (p0[0], p0[1]), (p1[0], p1[1]), col, 3)
-
-            h, w = vis.shape[:2]
-            cv2.rectangle(vis, (0, 0), (w, 40), (15, 18, 24), -1)
-            state = "GRASP (PINCH)" if pinch_closed else ("HAND OK" if res.hand_landmarks else "NO HAND")
-            cv2.putText(vis, f"MediaPipe 21-pt | t={t_sec:.1f}s | {state} | pts={len(waypoints)}", (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (80, 235, 120), 2)
-
-            if annotated_out_path is not None:
-                frames_rgb.append(cv2.cvtColor(vis, cv2.COLOR_BGR2RGB))
-    finally:
         landmarker.close()
 
     out_str = None
     if annotated_out_path is not None and frames_rgb:
         annotated_out_path.parent.mkdir(parents=True, exist_ok=True)
-        total_dur = max(0.5, raw_frames_bgr[-1][0])
-        est_fps = max(10, min(25, int(len(frames_rgb) / total_dur)))
+        total_dur = max(0.5, time.time() - t0)
+        est_fps = max(8, min(25, int(len(frames_rgb) / total_dur)))
         imageio.mimsave(annotated_out_path, frames_rgb, fps=est_fps)
         out_str = str(annotated_out_path)
 
     if len(waypoints) < 4:
-        raise RuntimeError("Hand not detected in enough frames (<4). Ensure good lighting and keep hand visible.")
+        raise RuntimeError("Too few hand frames captured (<4). Keep your hand visible and retry.")
 
     demo = DemoTrajectory(
         demo_id="live_webcam",
-        title=f"Live Camera Demo ({raw_frames_bgr[-1][0]:.1f}s)",
+        title=f"Live Camera Demo ({time.time() - t0:.1f}s)",
         waypoints=waypoints,
         instruction=instruction,
         source="webcam",

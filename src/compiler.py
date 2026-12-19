@@ -48,7 +48,7 @@ def default_sme_scene() -> WorkspaceScene:
                 label="Steel Bracket #A4",
                 role="pickable",
                 x=0.42,
-                y=-0.12,
+                y=-0.16,
                 z=0.04,
                 radius=0.04,
                 height=0.06,

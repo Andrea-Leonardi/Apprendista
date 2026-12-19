@@ -90,6 +90,7 @@ Baseline from track market research `[verified: track landscape]`: KUKA LBR iisy
 | 12:07 | Gate self-assessment via `scripts/score.py` | Verified output: Potential 73/100, Readiness 85/100, Verdict BUILD IT | None |
 | 12:08 | Gate 1 abstract | Verified character count via Python (`1103` <= `1200` chars) | First draft was 1198 chars (too close to 1200 with CRLF); trimmed to 1103 |
 | 12:15 | MuJoCo 6-DoF verifier (`sim_verifier.py`) | Ran `check_set.py` (12 cases) | Caught missing `<compiler angle="radian"/>` (joints defaulted to ±3 deg -> 8/12) and real forearm-fixture collision on `tray_qc` (10/12); fixed layout & verified 12/12 |
+| 15:24 | Official KUKA LBR iisy 3 R760 CAD meshes + YOLO11 real-object tracker | Rendered 3D preview & ran `check_set.py` + EN/IT prompt tests | Caught A5 wrist limit with negative nullspace bias and `link_6` connector box collision on `part_steel`; tuned nullspace IK & layout -> verified 12/12 |
 
 ## Checkpoints
 - 1st: MISSING — update after 13:30 Gate 1

@@ -1,0 +1,451 @@
+"""Prompt-Guided Real Object Detection & Movement Tracking (YOLO11 on RTX 4070 + LLM/Offline Parser).
+
+Workflow:
+  1. Parse natural-language prompt (Italian or English; uses OpenAI/LM-Studio LLM if configured in .env,
+     otherwise fast deterministic bilingual parser -> 100% offline safe).
+  2. Run YOLO11 (`models/yolo11n.pt`) on GPU/CPU over the live camera/tablet stream (or uploaded video).
+  3. Automatically detect the real tabletop objects (pick target, destination, obstacles) and track
+     the physical displacement of the target object as the operator moves it!
+  4. Synthesize a dynamic 3D WorkspaceScene + DemoTrajectory ready for Ask-Back, KUKA KRL compilation,
+     and real KUKA LBR iisy 3 R760 MuJoCo verification.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+import imageio.v2 as imageio
+import numpy as np
+
+from .schema import DemoTrajectory, HandWaypoint, WorkspaceObject, WorkspaceScene
+from .webcam_capture import _LatestFrameReader
+
+YOLO_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "yolo11n.pt"
+# Ensure Ultralytics stores config inside repo outputs (avoids permission warnings on Windows)
+os.environ.setdefault("YOLO_CONFIG_DIR", str(Path(__file__).resolve().parent.parent / "outputs" / ".ultralytics"))
+
+# Bilingual Italian/English synonyms -> YOLO COCO class names
+OBJECT_SYNONYMS: dict[str, str] = {
+    "bottle": "bottle",
+    "bottiglia": "bottle",
+    "bottiglietta": "bottle",
+    "fiala": "bottle",
+    "fialetta": "bottle",
+    "vial": "bottle",
+    "cup": "cup",
+    "tazza": "cup",
+    "bicchiere": "cup",
+    "mug": "cup",
+    "phone": "cell phone",
+    "cell phone": "cell phone",
+    "smartphone": "cell phone",
+    "telefono": "cell phone",
+    "cellulare": "cell phone",
+    "mouse": "mouse",
+    "book": "book",
+    "libro": "book",
+    "scatola": "book",
+    "box": "book",
+    "tray": "book",
+    "vassoio": "book",
+    "bowl": "bowl",
+    "ciotola": "bowl",
+    "scissors": "scissors",
+    "forbici": "scissors",
+    "remote": "remote",
+    "telecomando": "remote",
+    "pen": "remote",
+    "penna": "remote",
+    "apple": "apple",
+    "mela": "apple",
+    "banana": "banana",
+    "orange": "orange",
+    "arancia": "orange",
+    "keyboard": "keyboard",
+    "tastiera": "keyboard",
+    "backpack": "backpack",
+    "zaino": "backpack",
+    "fork": "fork",
+    "knife": "knife",
+    "spoon": "spoon",
+    "toothbrush": "toothbrush",
+}
+
+ROLE_COLORS_RGB: dict[str, tuple[float, float, float]] = {
+    "pickable": (0.15, 0.48, 0.94),
+    "tray": (0.18, 0.74, 0.36),
+    "obstacle": (0.88, 0.22, 0.22),
+    "human_zone": (0.95, 0.52, 0.10),
+}
+
+
+@dataclass
+class PromptIntent:
+    raw_prompt: str
+    pick_class: str
+    place_class: str | None = None
+    avoid_classes: list[str] = field(default_factory=list)
+    fragile: bool = False
+    parser_source: str = "offline_nlp"
+
+
+def parse_prompt_for_objects(prompt: str) -> PromptIntent:
+    """Extract (pick_class, place_class, avoid_classes) from text/spoken prompt.
+
+    Uses OpenAI-compatible LLM if OPENAI_API_KEY / VLM_BASE_URL is configured; otherwise instant offline parser.
+    """
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    base_url = os.getenv("VLM_BASE_URL", "").strip()
+    if api_key or base_url:
+        try:
+            from openai import OpenAI
+
+            client = OpenAI(api_key=api_key or "lm-studio", base_url=base_url or None)
+            model = os.getenv("VLM_MODEL", "gpt-4o-mini")
+            valid_classes = sorted(set(OBJECT_SYNONYMS.values()))
+            sys_msg = (
+                "Extract robot manipulation objects from the user's instruction and map them ONLY to these "
+                f"COCO classes: {valid_classes}. Return strict JSON: "
+                '{"pick_class": "...", "place_class": "..." or null, "avoid_classes": [...], "fragile": bool}.'
+            )
+            resp = client.chat.completions.create(
+                model=model,
+                messages=[{"role": "system", "content": sys_msg}, {"role": "user", "content": prompt}],
+                temperature=0.0,
+                max_tokens=150,
+            )
+            raw = resp.choices[0].message.content or "{}"
+            data = json.loads(raw[raw.find("{") : raw.rfind("}") + 1])
+            if data.get("pick_class") in valid_classes:
+                return PromptIntent(
+                    raw_prompt=prompt,
+                    pick_class=data["pick_class"],
+                    place_class=data.get("place_class") if data.get("place_class") in valid_classes else None,
+                    avoid_classes=[c for c in data.get("avoid_classes", []) if c in valid_classes],
+                    fragile=bool(data.get("fragile", False)),
+                    parser_source=f"llm:{model}",
+                )
+        except Exception:
+            pass
+
+    # Deterministic bilingual (IT + EN) offline parser — zero latency, zero failure
+    text = prompt.lower()
+    found_mentions: list[tuple[int, str]] = []
+    for word, coco in sorted(OBJECT_SYNONYMS.items(), key=lambda kv: -len(kv[0])):
+        idx = text.find(word)
+        if idx != -1:
+            found_mentions.append((idx, coco))
+    found_mentions.sort(key=lambda x: x[0])
+
+    # Deduplicate preserving order of appearance in sentence
+    ordered_classes: list[str] = []
+    for _, cls_name in found_mentions:
+        if cls_name not in ordered_classes:
+            ordered_classes.append(cls_name)
+
+    avoid_markers = ("avoid", "evita", "ostacol", "senza toccare", "around", "over", "sopra")
+    avoid_pos = min((text.find(m) for m in avoid_markers if text.find(m) != -1), default=len(text) + 1)
+
+    pick_class = ordered_classes[0] if ordered_classes else "bottle"
+    place_class = None
+    avoid_classes: list[str] = []
+
+    for idx, cls_name in found_mentions:
+        if cls_name == pick_class:
+            continue
+        if idx > avoid_pos:
+            if cls_name not in avoid_classes:
+                avoid_classes.append(cls_name)
+        elif place_class is None:
+            place_class = cls_name
+        elif cls_name not in avoid_classes:
+            avoid_classes.append(cls_name)
+
+    fragile = any(w in text for w in ("fragil", "vetro", "glass", "vial", "fial", "piano", "slow", "gentle"))
+    return PromptIntent(
+        raw_prompt=prompt,
+        pick_class=pick_class,
+        place_class=place_class,
+        avoid_classes=avoid_classes,
+        fragile=fragile,
+        parser_source="offline_nlp",
+    )
+
+
+def _uv_to_bench_xyz(u: float, v: float) -> tuple[float, float, float]:
+    """Map normalized image coordinates (u, v) cleanly into KUKA LBR iisy 3 R760 tabletop space (meters)."""
+    ry = round((u - 0.50) * 0.62, 3)
+    rx = round(0.40, 3)
+    rz = round(max(0.05, min(0.36, (0.84 - v) * 0.56)), 3)
+    return rx, ry, rz
+
+
+def _load_yolo():
+    from ultralytics import YOLO
+
+    if not YOLO_MODEL_PATH.exists():
+        raise FileNotFoundError(f"YOLO11 weights missing at {YOLO_MODEL_PATH}")
+    return YOLO(str(YOLO_MODEL_PATH))
+
+
+def record_real_object_demo(
+    prompt: str,
+    camera_source: int | str = 0,
+    flip_horizontal: bool = True,
+    rotate_180: bool = False,
+    annotated_out_path: Path | None = None,
+) -> tuple[DemoTrajectory, WorkspaceScene, PromptIntent, str | None, list[str]]:
+    """Live YOLO11 object tracking on RTX 4070:
+      - Finds real objects named in the prompt on the table
+      - Tracks the physical movement of the target object as the human moves it
+      - Builds a dynamic 3D MuJoCo WorkspaceScene matching the detected real objects!
+    """
+    intent = parse_prompt_for_objects(prompt)
+    model = _load_yolo()
+    reader = _LatestFrameReader(camera_source)
+
+    target_track: list[tuple[float, float, float, float]] = []  # (t, u, v, box_h_norm)
+    dest_samples: list[tuple[float, float]] = []
+    obstacle_samples: dict[str, list[tuple[float, float, float]]] = {}
+    multi_target_frames = 0
+    frames_rgb: list[np.ndarray] = []
+    trail_px: list[tuple[int, int]] = []
+    t0 = time.time()
+    frame_counter = 0
+
+    win_name = f"Apprendista YOLO11 — Move '{intent.pick_class}' (SPACE / q to stop)"
+    cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(win_name, 1120, 720)
+    cv2.setWindowProperty(win_name, cv2.WND_PROP_TOPMOST, 1)
+
+    try:
+        while True:
+            frame = reader.read_latest()
+            if frame is None:
+                time.sleep(0.005)
+                if (cv2.waitKey(1) & 0xFF) in (ord("q"), ord(" "), 27):
+                    break
+                continue
+
+            if rotate_180:
+                frame = cv2.rotate(frame, cv2.ROTATE_180)
+            if flip_horizontal:
+                frame = cv2.flip(frame, 1)
+
+            h, w = frame.shape[:2]
+            if w > 640:
+                scale = 640.0 / w
+                frame = cv2.resize(frame, (640, int(h * scale)))
+                h, w = frame.shape[:2]
+
+            elapsed = time.time() - t0
+            frame_counter += 1
+
+            res = model(frame, conf=0.30, verbose=False)[0]
+            pick_candidates: list[tuple[float, float, float, float, tuple[int, int, int, int]]] = []
+
+            for box in res.boxes:
+                cls_name = model.names[int(box.cls[0])]
+                conf = float(box.conf[0])
+                if cls_name == "person":
+                    continue
+                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                u = (x1 + x2) / (2.0 * w)
+                v = (y1 + y2) / (2.0 * h)
+                bh_norm = (y2 - y1) / float(h)
+
+                if cls_name == intent.pick_class:
+                    pick_candidates.append((conf, u, v, bh_norm, (x1, y1, x2, y2)))
+                elif intent.place_class and cls_name == intent.place_class:
+                    dest_samples.append((u, v))
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), (60, 220, 95), 3)
+                    cv2.putText(frame, f"DEST: {cls_name} {conf:.2f}", (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (60, 220, 95), 2)
+                elif cls_name in intent.avoid_classes or cls_name in set(OBJECT_SYNONYMS.values()):
+                    obstacle_samples.setdefault(cls_name, []).append((u, v, bh_norm))
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), (50, 60, 240), 2)
+                    cv2.putText(frame, f"OBSTACLE: {cls_name}", (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (50, 60, 240), 2)
+
+            if len(pick_candidates) >= 2:
+                multi_target_frames += 1
+
+            if pick_candidates:
+                # Pick closest to previous tracked position (or highest confidence on first detection)
+                if target_track:
+                    _, pu, pv, _ = target_track[-1]
+                    chosen = min(pick_candidates, key=lambda c: math.hypot(c[1] - pu, c[2] - pv))
+                else:
+                    chosen = max(pick_candidates, key=lambda c: c[0])
+                conf, u, v, bh_norm, (x1, y1, x2, y2) = chosen
+                target_track.append((elapsed, u, v, bh_norm))
+                cx, cy = int(u * w), int(v * h)
+                trail_px.append((cx, cy))
+                if len(trail_px) > 180:
+                    trail_px = trail_px[-180:]
+                cv2.rectangle(frame, (x1, y1), (x2, y2), (240, 140, 30), 3)
+                cv2.putText(frame, f"PICK: {intent.pick_class} {conf:.2f}", (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (240, 140, 30), 2)
+                cv2.circle(frame, (cx, cy), 8, (0, 180, 255), -1)
+
+            for i in range(1, len(trail_px)):
+                cv2.line(frame, trail_px[i - 1], trail_px[i], (0, 200, 255), 3)
+
+            # Top HUD
+            cv2.rectangle(frame, (0, 0), (w, 58), (15, 18, 24), -1)
+            cv2.putText(
+                frame,
+                f"YOLO11 LIVE {elapsed:.1f}s | Tracking '{intent.pick_class}' (pts={len(target_track)}) | [SPACE / q] STOP",
+                (10, 24),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.47,
+                (80, 235, 120),
+                2,
+            )
+            cv2.putText(
+                frame,
+                f"Prompt: pick={intent.pick_class} | dest={intent.place_class or 'moved end'} | avoid={intent.avoid_classes or 'auto'}",
+                (10, 47),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.40,
+                (225, 230, 235),
+                1,
+            )
+            cv2.imshow(win_name, frame)
+
+            if annotated_out_path is not None and frame_counter % 2 == 0 and len(frames_rgb) < 450:
+                frames_rgb.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+
+            if (cv2.waitKey(1) & 0xFF) in (ord("q"), ord(" "), 27) or elapsed >= 180.0:
+                break
+    finally:
+        reader.close()
+        cv2.destroyAllWindows()
+
+    out_str = None
+    if annotated_out_path is not None and frames_rgb:
+        annotated_out_path.parent.mkdir(parents=True, exist_ok=True)
+        est_fps = max(8, min(25, int(len(frames_rgb) / max(time.time() - t0, 0.5))))
+        imageio.mimsave(annotated_out_path, frames_rgb, fps=est_fps)
+        out_str = str(annotated_out_path)
+
+    if len(target_track) < 4:
+        raise RuntimeError(
+            f"Could not track '{intent.pick_class}' in enough frames (<4). "
+            "Make sure the object is visible to the camera and matches a YOLO class (e.g. bottle, cup, cell phone, mouse, book)."
+        )
+
+    # Convert real object movement into a DemoTrajectory + dynamic 3D MuJoCo WorkspaceScene
+    waypoints: list[HandWaypoint] = []
+    n = len(target_track)
+    for idx, (t_s, u, v, _) in enumerate(target_track):
+        rx, ry, rz = _uv_to_bench_xyz(u, v)
+        # Object is "grasped" during motion between start dwell and end dwell
+        pinch = (0 < idx < n - 1)
+        waypoints.append(HandWaypoint(t=round(t_s, 2), x=rx, y=ry, z=rz, pinch_closed=pinch))
+
+    start_x, start_y, _ = _uv_to_bench_xyz(target_track[0][1], target_track[0][2])
+    if dest_samples:
+        du = float(np.median([p[0] for p in dest_samples]))
+        dv = float(np.median([p[1] for p in dest_samples]))
+        end_x, end_y, _ = _uv_to_bench_xyz(du, dv)
+        dest_id = f"dest_{intent.place_class.replace(' ', '_')}" if intent.place_class else "dest_zone"
+        dest_label = f"Detected {intent.place_class.title()} Zone" if intent.place_class else "Demonstrated Drop Zone"
+    else:
+        end_x, end_y, _ = _uv_to_bench_xyz(target_track[-1][1], target_track[-1][2])
+        dest_id = "dest_drop_zone"
+        dest_label = "Demonstrated Drop Zone"
+
+    pick_id = f"real_{intent.pick_class.replace(' ', '_')}"
+    scene_objects: list[WorkspaceObject] = [
+        WorkspaceObject(
+            id=pick_id,
+            label=f"Detected {intent.pick_class.title()}",
+            role="pickable",
+            x=start_x,
+            y=start_y,
+            z=0.055,
+            radius=0.036,
+            height=0.11,
+            fragile=intent.fragile,
+            color_rgb=ROLE_COLORS_RGB["pickable"],
+        ),
+        WorkspaceObject(
+            id=dest_id,
+            label=dest_label,
+            role="tray",
+            x=end_x,
+            y=end_y,
+            z=0.025,
+            radius=0.075,
+            height=0.03,
+            color_rgb=ROLE_COLORS_RGB["tray"],
+        ),
+    ]
+
+    detected_summary = [f"PICK: {intent.pick_class} ({start_x:.2f}, {start_y:.2f})", f"DEST: {dest_label} ({end_x:.2f}, {end_y:.2f})"]
+
+    # Add real detected obstacles into the 3D MuJoCo scene!
+    for obs_cls, pts in obstacle_samples.items():
+        if len(pts) < 3:
+            continue
+        ou = float(np.median([p[0] for p in pts]))
+        ov = float(np.median([p[1] for p in pts]))
+        oh_norm = float(np.median([p[2] for p in pts]))
+        ox, oy, _ = _uv_to_bench_xyz(ou, ov)
+        # Skip if overlapping pick or drop zone directly
+        if math.hypot(ox - start_x, oy - start_y) < 0.08 or math.hypot(ox - end_x, oy - end_y) < 0.08:
+            continue
+        est_h = round(max(0.10, min(0.22, oh_norm * 0.45)), 3)
+        scene_objects.append(
+            WorkspaceObject(
+                id=f"obs_{obs_cls.replace(' ', '_')}",
+                label=f"Detected Obstacle ({obs_cls})",
+                role="obstacle",
+                x=ox,
+                y=oy,
+                z=est_h * 0.5,
+                radius=0.052,
+                height=est_h,
+                color_rgb=ROLE_COLORS_RGB["obstacle"],
+            )
+        )
+        detected_summary.append(f"OBSTACLE: {obs_cls} ({ox:.2f}, {oy:.2f}, h={est_h*100:.0f}cm)")
+
+    if multi_target_frames >= 3:
+        # Add a second pickable candidate so Ambiguity Gate catches multiple identical objects!
+        scene_objects.append(
+            WorkspaceObject(
+                id=f"{pick_id}_alt",
+                label=f"Second Detected {intent.pick_class.title()}",
+                role="pickable",
+                x=start_x,
+                y=round(start_y + 0.06, 3),
+                z=0.055,
+                radius=0.036,
+                height=0.11,
+                fragile=intent.fragile,
+                color_rgb=(0.45, 0.35, 0.90),
+            )
+        )
+        detected_summary.append(f"AMBIGUITY: Multiple '{intent.pick_class}' instances seen on table!")
+
+    dynamic_scene = WorkspaceScene(
+        name=f"Dynamic Real-Table Cell ({intent.pick_class} -> {dest_label})",
+        table_z=0.0,
+        max_reach_m=0.74,
+        min_reach_m=0.14,
+        objects=scene_objects,
+    )
+
+    demo = DemoTrajectory(
+        demo_id=f"yolo_{intent.pick_class.replace(' ', '_')}",
+        title=f"YOLO11 Real-Object Demo: {intent.pick_class} -> {dest_label}",
+        waypoints=waypoints,
+        instruction=prompt,
+        source="webcam",
+    )
+    return demo, dynamic_scene, intent, out_str, detected_summary

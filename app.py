@@ -14,7 +14,8 @@ import streamlit as st
 
 from check_set import get_12_check_cases, run_check_set
 from src.compiler import compile_demonstration, default_sme_scene
-from src.schema import DemoTrajectory
+from src.prompt_vision import parse_prompt_for_objects, record_real_object_demo
+from src.schema import DemoTrajectory, WorkspaceScene
 from src.sim_verifier import verify_program_in_mujoco
 from src.webcam_capture import process_video_file_demo, record_webcam_demo
 
@@ -33,52 +34,124 @@ st.markdown(
 
 st.title("Apprendista — From a Shown Job to a Checked Cobot Program")
 st.caption(
-    "Track 7: Learning from a person | Offline Webcam Demo -> Calibrated Ambiguity Ask-Back -> "
-    "Readable Program & KUKA KRL Export -> Deterministic MuJoCo 6-DoF Verification"
+    "Track 7: Learning from a person | Prompt + Real Object Tracking (YOLO11) or Hand Tracking (MediaPipe) -> "
+    "Calibrated Ask-Back -> Readable Primitives & KUKA KRL -> Official KUKA LBR iisy 3 R760 MuJoCo Verification"
 )
 
-scene = default_sme_scene()
+default_scene = default_sme_scene()
 cases = get_12_check_cases()
 preset_map: dict[str, DemoTrajectory] = {f"[{c.category}] {c.case_id}: {c.demo.title}": c.demo for c in cases}
 
+if "active_scene" not in st.session_state:
+    st.session_state.active_scene = default_scene
 if "active_demo" not in st.session_state:
-    st.session_state.active_demo = cases[5].demo  # Default: A06 Ambiguous release (great wow factor!)
+    st.session_state.active_demo = cases[5].demo
 if "answers" not in st.session_state:
     st.session_state.answers = {}
 if "last_sim" not in st.session_state:
     st.session_state.last_sim = None
-if "last_sim_key" not in st.session_state:
-    st.session_state.last_sim_key = ""
+if "detected_summary" not in st.session_state:
+    st.session_state.detected_summary = []
+
+
+def _normalize_cam_source(raw_str: str) -> int | str:
+    raw = raw_str.strip()
+    if raw.isdigit():
+        return int(raw)
+    if not raw.startswith(("http://", "https://", "rtsp://")):
+        raw = "http://" + raw
+    if raw.startswith("http") and raw.count("/") == 2:
+        raw = raw + "/video"
+    return raw
+
 
 tab_demo, tab_checkset, tab_arch = st.tabs(
     ["1. Live Pipeline Demo", "2. 12-Case Check Set", "3. Real vs Mocked (Transparency)"]
 )
 
 with tab_demo:
-    col_in, col_ask, col_code = st.columns([1.05, 1.15, 1.25], gap="medium")
+    col_in, col_ask, col_code = st.columns([1.10, 1.10, 1.25], gap="medium")
 
     # --- STEP 1: SHOW THE JOB ---
     with col_in:
         st.subheader("Step 1 · Show the Job")
         input_mode = st.radio(
-            "Demonstration source",
-            ["Phone Video Upload (MP4/MOV)", "Live Camera / Phone Stream", "Preset SME Demos"],
+            "Demonstration mode",
+            [
+                "Prompt + Real Objects (YOLO11 -> 3D KUKA)",
+                "Preset SME Demos",
+                "Live Hand Tracking (AR Bench)",
+                "Phone Video Upload (MP4/MOV)",
+            ],
             horizontal=False,
         )
 
-        if input_mode == "Preset SME Demos":
-            selected_label = st.selectbox(
-                "Pick a shop-floor scenario",
-                list(preset_map.keys()),
-                index=5,
+        if input_mode == "Prompt + Real Objects (YOLO11 -> 3D KUKA)":
+            prompt_txt = st.text_input(
+                "Spoken / Text Prompt (EN or IT)",
+                value="Pick up the bottle and move it to the cup avoiding the cell phone",
+                key="yolo_prompt",
             )
+            parsed = parse_prompt_for_objects(prompt_txt)
+            st.caption(
+                f"Parser (`{parsed.parser_source}`): **PICK**=`{parsed.pick_class}` · "
+                f"**DEST**=`{parsed.place_class or 'moved end'}` · **AVOID**=`{parsed.avoid_classes or ['auto']}`"
+            )
+            cam_yolo = st.text_input(
+                "Camera index or Tablet IP URL",
+                value="http://172.20.10.3:8080/video",
+                key="yolo_cam",
+                help="0 = laptop webcam | or http://<IP>:8080/video (Android IP Webcam)",
+            )
+            c1, c2 = st.columns(2)
+            y_flip = c1.checkbox("Flip Horizontal", value=True, key="y_flip")
+            y_rot = c2.checkbox("Rotate 180°", value=False, key="y_rot")
+
+            if st.button("Detect Objects & Track Movement (YOLO11)", type="primary", width="stretch"):
+                yolo_mp4 = Path(__file__).parent / "outputs" / "yolo_real_objects.mp4"
+                try:
+                    with st.spinner(
+                        f"YOLO11 tracking '{parsed.pick_class}' on GPU — move the object on the desk, then press SPACE or 'q'..."
+                    ):
+                        y_demo, y_scene, _, y_vid, det_list = record_real_object_demo(
+                            prompt=prompt_txt,
+                            camera_source=_normalize_cam_source(cam_yolo),
+                            flip_horizontal=y_flip,
+                            rotate_180=y_rot,
+                            annotated_out_path=yolo_mp4,
+                        )
+                    st.session_state.active_demo = y_demo
+                    st.session_state.active_scene = y_scene
+                    st.session_state.yolo_video = y_vid
+                    st.session_state.detected_summary = det_list
+                    st.session_state.answers = {}
+                    st.session_state.last_sim = None
+                    st.success(f"Tracked {len(y_demo.waypoints)} frames of '{parsed.pick_class}' and built 3D KUKA cell!")
+                except Exception as exc:
+                    st.error(f"YOLO11 tracking failed: {exc}")
+
+            if st.session_state.get("detected_summary"):
+                st.markdown("**Detected Real Objects Mapped to 3D Cell:**")
+                for line in st.session_state["detected_summary"]:
+                    st.write(f"- {line}")
+            if st.session_state.get("yolo_video") and Path(st.session_state["yolo_video"]).exists():
+                st.video(st.session_state["yolo_video"])
+
+        elif input_mode == "Preset SME Demos":
+            selected_label = st.selectbox("Pick a shop-floor scenario", list(preset_map.keys()), index=5)
             chosen_demo = preset_map[selected_label]
             custom_instr = st.text_input("Optional operator speech / note", value=chosen_demo.instruction)
             active_demo = chosen_demo.model_copy(update={"instruction": custom_instr})
-            if st.session_state.active_demo.demo_id != active_demo.demo_id or st.session_state.active_demo.instruction != active_demo.instruction:
+            if (
+                st.session_state.active_demo.demo_id != active_demo.demo_id
+                or st.session_state.active_demo.instruction != active_demo.instruction
+            ):
                 st.session_state.active_demo = active_demo
+                st.session_state.active_scene = default_scene
+                st.session_state.detected_summary = []
                 st.session_state.answers = {}
                 st.session_state.last_sim = None
+
         elif input_mode == "Phone Video Upload (MP4/MOV)":
             up_instr = st.text_input("Optional spoken/text hint", value="Move part to the left tray", key="up_instr")
             uploaded = st.file_uploader("Upload 5–10s phone video of your hand over the desk", type=["mp4", "mov", "avi", "webm"])
@@ -90,50 +163,44 @@ with tab_demo:
                 try:
                     with st.spinner("Tracking 21-point hand skeleton across phone video..."):
                         vid_demo, tracked_path = process_video_file_demo(
-                            tmp_in, instruction=up_instr, scene=scene, annotated_out_path=tracked_mp4
+                            tmp_in, instruction=up_instr, scene=default_scene, annotated_out_path=tracked_mp4
                         )
                     st.session_state.active_demo = vid_demo
+                    st.session_state.active_scene = default_scene
                     st.session_state.tracked_video = tracked_path
                     st.session_state.answers = {}
                     st.session_state.last_sim = None
-                    st.success(f"Extracted {len(vid_demo.waypoints)} 3D hand waypoints from phone video!")
+                    st.success(f"Extracted {len(vid_demo.waypoints)} hand waypoints from phone video!")
                 except Exception as exc:
                     st.error(f"Video tracking failed: {exc}")
             if st.session_state.get("tracked_video") and Path(st.session_state["tracked_video"]).exists():
                 st.video(st.session_state["tracked_video"])
+
         else:
             cam_src_raw = st.text_input(
                 "Camera index or Phone IP stream URL",
                 value="http://172.20.10.3:8080/video",
-                help="0 = laptop webcam | 1 = USB phone cam | or http://<IP>:8080/video (IP Webcam)",
+                help="0 = laptop webcam | or http://<IP>:8080/video (IP Webcam)",
             )
             cam_instr = st.text_input("Optional spoken/text hint", value="Move part to the left tray", key="cam_instr")
             c_flip, c_rot = st.columns(2)
             flip_h = c_flip.checkbox("Flip Horizontal (un-mirror)", value=True)
             rot_180 = c_rot.checkbox("Rotate 180°", value=False)
-            if st.button("Start Continuous Recording (press SPACE or 'q' to stop)", type="primary", width="stretch"):
-                raw = cam_src_raw.strip()
-                if raw.isdigit():
-                    cam_source: int | str = int(raw)
-                else:
-                    if not raw.startswith(("http://", "https://", "rtsp://")):
-                        raw = "http://" + raw
-                    if raw.startswith("http") and raw.count("/") == 2:
-                        raw = raw + "/video"
-                    cam_source = raw
+            if st.button("Start Continuous Hand Tracking (SPACE / 'q' to stop)", type="primary", width="stretch"):
                 live_mp4 = Path(__file__).parent / "outputs" / "live_hand_recording.mp4"
                 try:
-                    with st.spinner("Recording continuously — pinch to PICK, lift, open to PLACE, press SPACE or 'q' when done..."):
+                    with st.spinner("Live hand tracking — pinch to PICK, lift, open to PLACE, press SPACE or 'q' when done..."):
                         live_demo, live_path = record_webcam_demo(
                             duration_s=None,
                             instruction=cam_instr,
-                            camera_source=cam_source,
-                            scene=scene,
+                            camera_source=_normalize_cam_source(cam_src_raw),
+                            scene=default_scene,
                             flip_horizontal=flip_h,
                             rotate_180=rot_180,
                             annotated_out_path=live_mp4,
                         )
                     st.session_state.active_demo = live_demo
+                    st.session_state.active_scene = default_scene
                     st.session_state.live_video = live_path
                     st.session_state.answers = {}
                     st.session_state.last_sim = None
@@ -143,15 +210,15 @@ with tab_demo:
             if st.session_state.get("live_video") and Path(st.session_state["live_video"]).exists():
                 st.video(st.session_state["live_video"])
 
+        scene: WorkspaceScene = st.session_state.active_scene
         demo: DemoTrajectory = st.session_state.active_demo
         st.info(
             f"**Active demo:** {demo.title}\n\n"
-            f"**Waypoints:** {len(demo.waypoints)} · **Source:** `{demo.source}`\n\n"
-            f"**Instruction:** `{demo.instruction or '(none)'}`"
+            f"**Scene:** {scene.name}\n\n"
+            f"**Waypoints:** {len(demo.waypoints)} · **Source:** `{demo.source}`"
         )
 
-        # Compact bench map table
-        with st.expander("Bench layout (KUKA LBR iisy 6 cell)", expanded=False):
+        with st.expander("3D Cell Objects (KUKA LBR iisy 3 R760)", expanded=False):
             bench_rows = [
                 {"ID": o.id, "Label": o.label, "Role": o.role, "X (m)": o.x, "Y (m)": o.y, "Z (m)": o.z}
                 for o in scene.objects
@@ -192,7 +259,7 @@ with tab_demo:
                 st.rerun()
         else:
             st.markdown(
-                '<div class="pass-box">Intent clear (0 unresolved ambiguities) — Ready for MuJoCo Verification.</div>',
+                '<div class="pass-box">Intent clear (0 unresolved ambiguities) — Ready for KUKA LBR iisy Verification.</div>',
                 unsafe_allow_html=True,
             )
             if st.session_state.answers:
@@ -223,14 +290,14 @@ with tab_demo:
 
     st.divider()
 
-    # --- STEP 4: MUJOCO 6-DOF VERIFICATION ---
-    st.subheader("Step 4 · Deterministic MuJoCo 6-DoF Simulation Check")
+    # --- STEP 4: OFFICIAL KUKA LBR iisy 3 R760 MUJOCO VERIFICATION ---
+    st.subheader("Step 4 · Deterministic MuJoCo 6-DoF Verification (Official KUKA LBR iisy 3 R760)")
 
     col_btn1, col_btn2, col_btn3 = st.columns([1.2, 1.2, 1.6])
     can_run = comp.program is not None and len(comp.ambiguities) == 0
     with col_btn1:
         run_sim_clicked = st.button(
-            "Verify Program in MuJoCo 3D",
+            "Verify on KUKA LBR iisy (MuJoCo 3D)",
             type="primary",
             disabled=not can_run,
             width="stretch",
@@ -247,25 +314,25 @@ with tab_demo:
                 st.session_state.answers["clearance_mode"] = "auto_lift"
                 comp_fixed = compile_demonstration(demo, scene, answers=st.session_state.answers)
                 out_mp4 = Path(__file__).parent / "outputs" / "sim_replay.mp4"
-                with st.spinner("Re-verifying fixed program in MuJoCo 6-DoF physics engine..."):
+                with st.spinner("Re-verifying fixed program on KUKA LBR iisy 3 R760..."):
                     st.session_state.last_sim = verify_program_in_mujoco(comp_fixed.program, scene, render_video_path=out_mp4)
                 st.rerun()
 
     if (run_sim_clicked or force_sim_clicked) and comp.program is not None:
         out_mp4 = Path(__file__).parent / "outputs" / "sim_replay.mp4"
-        with st.spinner("Running 6-DoF inverse kinematics, joint-limit checks & collision detection in MuJoCo..."):
+        with st.spinner("Running 6-DoF KUKA LBR iisy IK, joint-limit checks & CAD collision detection in MuJoCo..."):
             st.session_state.last_sim = verify_program_in_mujoco(comp.program, scene, render_video_path=out_mp4)
 
     sim_res = st.session_state.last_sim
     if sim_res is not None:
-        c_vid, c_metrics = st.columns([1.25, 1.0], gap="large")
+        c_vid, c_metrics = st.columns([1.3, 1.0], gap="large")
         with c_vid:
             if sim_res.video_path and Path(sim_res.video_path).exists():
                 st.video(sim_res.video_path)
         with c_metrics:
             if sim_res.passed:
                 st.markdown(
-                    '<div class="pass-box">VERIFICATION PASSED — Safe to export to KUKA controller.</div>',
+                    '<div class="pass-box">VERIFICATION PASSED — Safe to export to KUKA LBR iisy controller.</div>',
                     unsafe_allow_html=True,
                 )
             else:
@@ -286,16 +353,16 @@ with tab_demo:
                 if sim_res.suggested_fix:
                     st.warning(f"**Suggested fix:** {sim_res.suggested_fix}")
             else:
-                st.success(f"Checked {sim_res.waypoints_checked} interpolated 6-DoF configurations with zero collisions.")
+                st.success(f"Checked {sim_res.waypoints_checked} interpolated KUKA 6-DoF configurations with zero collisions.")
 
 with tab_checkset:
-    st.subheader("Honest 12-Case Deterministic Check Set")
+    st.subheader("Honest 12-Case Deterministic Check Set (Official KUKA LBR iisy 3 R760)")
     st.write(
         "Evaluates 4 CLEAR demos (expect 0 ambiguities + SIM PASS), 4 AMBIGUOUS demos (expect Ask-Back triggered), "
         "and 4 UNSAFE demos (expect MuJoCo SIM FAIL on collision, reach, or human-zone intrusion)."
     )
-    if st.button("Run All 12 Cases Live in MuJoCo", type="primary"):
-        with st.spinner("Running 12 cases through compiler + MuJoCo 6-DoF verifier..."):
+    if st.button("Run All 12 Cases Live on KUKA LBR iisy", type="primary"):
+        with st.spinner("Running 12 cases through compiler + official KUKA LBR iisy MuJoCo verifier..."):
             passed, total, rows = run_check_set()
         k1, k2, k3 = st.columns(3)
         k1.metric("Overall Check-Set Score", f"{passed} / {total}", f"{passed / total * 100:.1f}%")
@@ -308,11 +375,13 @@ with tab_arch:
     st.table(
         pd.DataFrame(
             [
-                {"Component": "Webcam hand tracking (MediaPipe / OpenCV)", "Status": "REAL (runs live locally)", "Notes": "Fallback recorded trajectories included for bad venue lighting"},
-                {"Component": "Ambiguity Gate (softmax confidence + threshold τ=0.78)", "Status": "REAL (deterministic)", "Notes": "Inspired by KnowNo (arXiv:2307.01928); future version calibrates τ via conformal prediction on real SME logs"},
-                {"Component": "Readable Program + KUKA KRL (.src) export", "Status": "REAL (generated per run)", "Notes": "Formatted to match KUKA LBR iisy / Zimmer gripper conventions"},
-                {"Component": "6-DoF Physics & Collision Verification (MuJoCo)", "Status": "REAL (MuJoCo 4.2.0)", "Notes": "6-DoF Jacobian IK, joint limits, obstacle & human-zone contacts"},
-                {"Component": "Physical KUKA LBR iisy KRC5 cable execution", "Status": "SIMULATED / NOT RUN", "Notes": "iiQWorks.Sim paid VRC license pending; verified in open MuJoCo instead"},
+                {"Component": "Prompt -> Target/Obstacle Parser (LLM + Offline NLP)", "Status": "REAL (runs locally)", "Notes": "Uses OpenAI/LM Studio if configured in .env; deterministic bilingual IT/EN fallback offline"},
+                {"Component": "Real Object Detection & Movement Tracking (YOLO11)", "Status": "REAL (GPU RTX 4070)", "Notes": "Detects real tabletop objects (bottle, cup, cell phone, mouse, book...) and tracks displacement"},
+                {"Component": "Hand Tracking (Google MediaPipe 21-pt HandLandmarker)", "Status": "REAL (offline CPU)", "Notes": "Live stream + uploaded MP4/MOV video support"},
+                {"Component": "Ambiguity Gate (softmax confidence + threshold τ=0.78)", "Status": "REAL (deterministic)", "Notes": "Inspired by KnowNo (arXiv:2307.01928)"},
+                {"Component": "Readable Program + KUKA KRL (.src) export", "Status": "REAL (generated per run)", "Notes": "Matches KUKA LBR iisy / Zimmer gripper conventions"},
+                {"Component": "6-DoF KUKA LBR iisy 3 R760 Physics & Collision Check (MuJoCo)", "Status": "REAL (official Apache-2.0 CAD STLs)", "Notes": "From kroshu/kuka_robot_descriptions; official joint limits & collision STLs"},
+                {"Component": "3D depth sensor (RGB-D camera) & physical KRC5 execution", "Status": "SIMULATED TODAY", "Notes": "No RGB-D camera on site -> mapped into 3D simulated cell; production swaps in 1x ~€300 RGB-D camera"},
             ]
         )
     )
