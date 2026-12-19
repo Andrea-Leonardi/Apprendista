@@ -1,4 +1,4 @@
-# Show2Check — From a Shown Job to a Checked Cobot Program
+# Apprendista — From a Shown Job to a Checked Cobot Program
 
 Track: **Learning from a person** (`htf-track-7`) — *Hack the Future · Robotics & Physical AI (OGR Torino, 19/12/2026)* `[verified: Control8]`
 

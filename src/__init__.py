@@ -1,1 +1,1 @@
-"""Show2Check core package — Offline Demonstration to Checked Robot Program."""
+"""Apprendista core package — Offline Demonstration to Checked Robot Program."""

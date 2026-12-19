@@ -1,4 +1,4 @@
-"""Show2Check — Interactive Demo App for Hack the Future (htf-track-7: Learning from a person).
+"""Apprendista — Interactive Demo App for Hack the Future (htf-track-7: Learning from a person).
 
 Run:
     conda activate physical_ai
@@ -18,7 +18,7 @@ from src.schema import DemoTrajectory
 from src.sim_verifier import verify_program_in_mujoco
 from src.webcam_capture import process_video_file_demo, record_webcam_demo
 
-st.set_page_config(page_title="Show2Check — Learning from a Person", layout="wide")
+st.set_page_config(page_title="Apprendista — Learning from a Person", layout="wide")
 
 st.markdown(
     """
@@ -31,7 +31,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.title("Show2Check — From a Shown Job to a Checked Cobot Program")
+st.title("Apprendista — From a Shown Job to a Checked Cobot Program")
 st.caption(
     "Track 7: Learning from a person | Offline Webcam Demo -> Calibrated Ambiguity Ask-Back -> "
     "Readable Program & KUKA KRL Export -> Deterministic MuJoCo 6-DoF Verification"

@@ -1,4 +1,4 @@
-"""Honest 12-Case Deterministic Check Set for Show2Check (`htf-track-7`).
+"""Honest 12-Case Deterministic Check Set for Apprendista (`htf-track-7`).
 
 Tests 3 critical categories (4 cases each = 12 total):
   - Cases 01–04 (CLEAR): unambiguous, safe demonstrations -> expect 0 ambiguities & SIM PASS
@@ -176,7 +176,7 @@ def run_check_set() -> tuple[int, int, list[dict]]:
 
 if __name__ == "__main__":
     passed, total, rows = run_check_set()
-    print(f"\n=== SHOW2CHECK DETERMINISTIC CHECK SET: {passed}/{total} ({passed/total*100:.1f}%) ===")
+    print(f"\n=== APPRENDISTA DETERMINISTIC CHECK SET: {passed}/{total} ({passed/total*100:.1f}%) ===")
     print(f"{'ID':<5} {'CAT':<10} {'EXPECTED':<10} {'ASK-BACK':<10} {'SIM VERDICT':<32} {'OK'}")
     print("-" * 82)
     for r in rows:

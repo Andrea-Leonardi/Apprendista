@@ -1,4 +1,4 @@
-"""Compiler & Calibrated Ambiguity Gate (Ask-Back) for Show2Check.
+"""Compiler & Calibrated Ambiguity Gate (Ask-Back) for Apprendista.
 
 Turns a human hand trajectory (+ optional text hint) into:
   1. Calibrated ambiguity issues (KnowNo-style softmax confidence vs threshold tau)

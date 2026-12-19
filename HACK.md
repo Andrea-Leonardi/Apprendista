@@ -1,4 +1,4 @@
-# HACK.md — Show2Check (Learning from a Person)
+# HACK.md — Apprendista (Learning from a Person)
 
 > The team's single source of truth for the day. Updated by the team and by 8hack. Every fact carries
 > a marker: `[verified: source]` · `[declared]` · `[unverified]`. An empty section says
@@ -29,7 +29,7 @@ Production leads in high-mix, low-volume SMEs lose line uptime and external inte
 We focus on steps 1–3 of cobot changeover (**demonstrate job offline -> disambiguate unclear intent -> verify readable program in simulation**) for high-mix SME pick-and-place / kitting cells. We explicitly ignore: force-control insertion, deformable parts, and live physical KRC5 field deployment today.
 
 ### Q3 · UVP to test
-For production leads in high-mix SMEs who cannot afford integrator delays or opaque black-box policies at every batch changeover, **Show2Check** turns a 15-second offline webcam demonstration into a readable, simulation-verified robot program — unlike vendor hand-guiding (rigid coordinates, stops the line) or open VLA policies (opaque actions) — because it compiles hand trajectories into typed primitives, asks back when ambiguous, and runs deterministic collision/joint-limit checks in MuJoCo before execution.
+For production leads in high-mix SMEs who cannot afford integrator delays or opaque black-box policies at every batch changeover, **Apprendista** turns a 15-second offline webcam demonstration into a readable, simulation-verified robot program — unlike vendor hand-guiding (rigid coordinates, stops the line) or open VLA policies (opaque actions) — because it compiles hand trajectories into typed primitives, asks back when ambiguous, and runs deterministic collision/joint-limit checks in MuJoCo before execution.
 Hypothesis: We believe non-programmer operators/mentors will trust and prefer a readable, simulation-checked program with targeted ask-back over opaque playback because they can inspect every step and catch unsafe or ambiguous intents before the arm moves.
 Test today: (1) Deterministic 12-case check set (4 clear, 4 ambiguous, 4 unsafe); (2) 3 proxy interviews at lunch with KUKA/robotics practitioners in the room.
 Kill criterion (ex-ante): <75% on the 12-case check set OR <2 of 3 practitioners confirming changeover reprogramming + lack of pre-run verification as a real SME pain -> narrow the wedge. Result: pending.

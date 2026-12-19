@@ -298,7 +298,7 @@ def record_webcam_demo(
     t0 = time.time()
     max_s = duration_s if duration_s is not None else 300.0
 
-    win_name = "Show2Check — Live Record (SPACE / q to finish)"
+    win_name = "Apprendista — Live Record (SPACE / q to finish)"
     cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(win_name, 1120, 720)
     cv2.setWindowProperty(win_name, cv2.WND_PROP_TOPMOST, 1)
