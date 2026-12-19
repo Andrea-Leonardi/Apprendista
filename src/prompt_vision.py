@@ -185,12 +185,42 @@ def parse_prompt_for_objects(prompt: str) -> PromptIntent:
     )
 
 
+IGNORE_BG_CLASSES = {"person", "dining table", "chair", "couch", "bed", "tv", "refrigerator", "door", "window"}
+
+
 def _uv_to_bench_xyz(u: float, v: float) -> tuple[float, float, float]:
     """Map normalized image coordinates (u, v) cleanly into KUKA LBR iisy 3 R760 tabletop space (meters)."""
     ry = round((u - 0.50) * 0.62, 3)
-    rx = round(0.40, 3)
+    # Spread depth X slightly across tabletop so objects at different table depths never overlap!
+    rx = round(max(0.26, min(0.54, 0.28 + (1.0 - v) * 0.28)), 3)
     rz = round(max(0.05, min(0.36, (0.84 - v) * 0.56)), 3)
     return rx, ry, rz
+
+
+def _cluster_detections(
+    samples: list[tuple[str, float, float, float]], merge_radius: float = 0.11
+) -> list[tuple[str, float, float, float, int]]:
+    """Cluster repeated frame detections into distinct physical object instances (keeps 2 bottles as 2!)."""
+    clusters: list[dict] = []
+    for cls_name, u, v, bh in samples:
+        matched = None
+        for cl in clusters:
+            if cl["cls"] == cls_name and math.hypot(u - cl["u"], v - cl["v"]) < merge_radius:
+                matched = cl
+                break
+        if matched is None:
+            clusters.append({"cls": cls_name, "us": [u], "vs": [v], "bhs": [bh], "u": u, "v": v})
+        else:
+            matched["us"].append(u)
+            matched["vs"].append(v)
+            matched["bhs"].append(bh)
+            matched["u"] = float(np.median(matched["us"]))
+            matched["v"] = float(np.median(matched["vs"]))
+    return [
+        (cl["cls"], cl["u"], cl["v"], float(np.median(cl["bhs"])), len(cl["us"]))
+        for cl in clusters
+        if len(cl["us"]) >= 2
+    ]
 
 
 def _load_yolo():
@@ -221,7 +251,7 @@ def record_real_object_demo(
     target_track: list[tuple[float, float, float, float, bool]] = []  # (t, u, v, box_h_norm, is_gripped)
     hand_track: list[tuple[float, float, float, bool]] = []          # (t, u, v, is_gripped)
     dest_samples: list[tuple[float, float]] = []
-    obstacle_samples: dict[str, list[tuple[float, float, float]]] = {}
+    all_scene_samples: list[tuple[str, float, float, float]] = []    # (cls_name, u, v, bh_norm)
     multi_target_frames = 0
     frames_rgb: list[np.ndarray] = []
     trail_px: list[tuple[int, int, bool]] = []
@@ -280,14 +310,14 @@ def record_real_object_demo(
                 hand_uv = (hu, hv)
                 hand_px = (hcx, hcy)
 
-            # 2) YOLO11 Real-Object Detection on GPU
-            res = model(frame, conf=0.30, verbose=False)[0]
+            # 2) YOLO11 Real-Object Detection on GPU (keep ALL tabletop objects!)
+            res = model(frame, conf=0.22, verbose=False)[0]
             pick_candidates: list[tuple[float, float, float, float, tuple[int, int, int, int]]] = []
 
             for box in res.boxes:
                 cls_name = model.names[int(box.cls[0])]
                 conf = float(box.conf[0])
-                if cls_name == "person":
+                if cls_name in IGNORE_BG_CLASSES:
                     continue
                 x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
                 u = (x1 + x2) / (2.0 * w)
@@ -296,14 +326,16 @@ def record_real_object_demo(
 
                 if cls_name == intent.pick_class:
                     pick_candidates.append((conf, u, v, bh_norm, (x1, y1, x2, y2)))
+                    all_scene_samples.append((cls_name, u, v, bh_norm))
                 elif intent.place_class and cls_name == intent.place_class:
                     dest_samples.append((u, v))
+                    all_scene_samples.append((cls_name, u, v, bh_norm))
                     cv2.rectangle(frame, (x1, y1), (x2, y2), (60, 220, 95), 3)
                     cv2.putText(frame, f"DEST: {cls_name} {conf:.2f}", (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (60, 220, 95), 2)
-                elif cls_name in intent.avoid_classes or cls_name in set(OBJECT_SYNONYMS.values()):
-                    obstacle_samples.setdefault(cls_name, []).append((u, v, bh_norm))
+                else:
+                    all_scene_samples.append((cls_name, u, v, bh_norm))
                     cv2.rectangle(frame, (x1, y1), (x2, y2), (50, 60, 240), 2)
-                    cv2.putText(frame, f"OBSTACLE: {cls_name}", (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (50, 60, 240), 2)
+                    cv2.putText(frame, f"OBJ: {cls_name} {conf:.2f}", (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (50, 60, 240), 2)
 
             if len(pick_candidates) >= 2:
                 multi_target_frames += 1
@@ -491,36 +523,43 @@ def record_real_object_demo(
 
     detected_summary = [f"PICK: {intent.pick_class} ({start_x:.2f}, {start_y:.2f})", f"DEST: {dest_label} ({end_x:.2f}, {end_y:.2f})"]
 
-    # Add real detected obstacles into the 3D MuJoCo scene!
-    for obs_cls, pts in obstacle_samples.items():
-        if len(pts) < 3:
-            continue
-        ou = float(np.median([p[0] for p in pts]))
-        ov = float(np.median([p[1] for p in pts]))
-        oh_norm = float(np.median([p[2] for p in pts]))
+    # Add EVERY distinct real object instance detected on the desk into the 3D MuJoCo scene!
+    clustered = _cluster_detections(all_scene_samples, merge_radius=0.11)
+    obs_counter = 0
+    for cls_name, ou, ov, oh_norm, count in clustered:
         ox, oy, _ = _uv_to_bench_xyz(ou, ov)
-        # Skip if overlapping pick or drop zone directly
-        if math.hypot(ox - start_x, oy - start_y) < 0.08 or math.hypot(ox - end_x, oy - end_y) < 0.08:
+        # Skip the primary picked object itself (already added at start_x, start_y) and its moved end spot
+        if cls_name == intent.pick_class and (
+            math.hypot(ox - start_x, oy - start_y) < 0.09 or math.hypot(ox - end_x, oy - end_y) < 0.09
+        ):
             continue
-        est_h = round(max(0.10, min(0.22, oh_norm * 0.45)), 3)
+        # Skip primary destination object (already added as tray at end_x, end_y)
+        if intent.place_class and cls_name == intent.place_class and math.hypot(ox - end_x, oy - end_y) < 0.09:
+            continue
+
+        obs_counter += 1
+        est_h = round(max(0.08, min(0.20, oh_norm * 0.42)), 3)
+        role_val = "pickable" if cls_name == intent.pick_class else "obstacle"
+        oid = f"real_{cls_name.replace(' ', '_')}_{obs_counter}"
         scene_objects.append(
             WorkspaceObject(
-                id=f"obs_{obs_cls.replace(' ', '_')}",
-                label=f"Detected Obstacle ({obs_cls})",
-                role="obstacle",
+                id=oid,
+                label=f"Detected {cls_name.title()} #{obs_counter}",
+                role=role_val,  # type: ignore[arg-type]
                 x=ox,
                 y=oy,
                 z=est_h * 0.5,
-                radius=0.052,
+                radius=0.048,
                 height=est_h,
-                color_rgb=ROLE_COLORS_RGB["obstacle"],
-                mesh_kind=obs_cls,
+                fragile=(cls_name == intent.pick_class and intent.fragile),
+                color_rgb=ROLE_COLORS_RGB[role_val],
+                mesh_kind=cls_name,
             )
         )
-        detected_summary.append(f"OBSTACLE: {obs_cls} ({ox:.2f}, {oy:.2f}, h={est_h*100:.0f}cm)")
+        detected_summary.append(f"{role_val.upper()}: {cls_name} #{obs_counter} ({ox:.2f}, {oy:.2f}, seen {count}x)")
 
-    if multi_target_frames >= 3:
-        # Add a second pickable candidate so Ambiguity Gate catches multiple identical objects!
+    if multi_target_frames >= 3 and not any(o.role == "pickable" and o.id != pick_id for o in scene_objects):
+        # Fallback if two identical objects were very close together -> still surface ambiguity!
         scene_objects.append(
             WorkspaceObject(
                 id=f"{pick_id}_alt",
@@ -533,6 +572,7 @@ def record_real_object_demo(
                 height=0.11,
                 fragile=intent.fragile,
                 color_rgb=(0.45, 0.35, 0.90),
+                mesh_kind=intent.pick_class,
             )
         )
         detected_summary.append(f"AMBIGUITY: Multiple '{intent.pick_class}' instances seen on table!")
