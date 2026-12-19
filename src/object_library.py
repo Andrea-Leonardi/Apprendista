@@ -127,10 +127,11 @@ def render_object_geoms_xml(o: WorkspaceObject, prefix: str = "", include_collis
         )
 
     if kind in ("book",):
-        # 3D hardcover book / industrial box with white pages block
+        # 3D hardcover book / industrial box with white pages block (uses object color_rgb, e.g. red book!)
+        cr, cg, cb = o.color_rgb
         return col_geom + (
             f'      <geom name="{name_base}_cover" type="box" pos="0 0 0" size="0.072 0.095 0.016" '
-            f'rgba="0.16 0.36 0.66 1" contype="0" conaffinity="0"/>\n'
+            f'rgba="{cr:.2f} {cg:.2f} {cb:.2f} 1" contype="0" conaffinity="0"/>\n'
             f'      <geom name="{name_base}_pages" type="box" pos="0.004 0 0" size="0.068 0.090 0.013" '
             f'rgba="0.96 0.95 0.92 1" contype="0" conaffinity="0"/>'
         )

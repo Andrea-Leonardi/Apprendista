@@ -198,9 +198,9 @@ def _uv_to_bench_xyz(u: float, v: float) -> tuple[float, float, float]:
 
 
 def _cluster_detections(
-    samples: list[tuple[str, float, float, float]], merge_radius: float = 0.11
+    samples: list[tuple[str, float, float, float]], merge_radius: float = 0.12, min_frames: int = 6
 ) -> list[tuple[str, float, float, float, int]]:
-    """Cluster repeated frame detections into distinct physical object instances (keeps 2 bottles as 2!)."""
+    """Cluster repeated frame detections into stable physical object instances (eliminates flicker artifacts)."""
     clusters: list[dict] = []
     for cls_name, u, v, bh in samples:
         matched = None
@@ -216,11 +216,13 @@ def _cluster_detections(
             matched["bhs"].append(bh)
             matched["u"] = float(np.median(matched["us"]))
             matched["v"] = float(np.median(matched["vs"]))
-    return [
+    stable = [
         (cl["cls"], cl["u"], cl["v"], float(np.median(cl["bhs"])), len(cl["us"]))
         for cl in clusters
-        if len(cl["us"]) >= 2
+        if len(cl["us"]) >= min_frames
     ]
+    stable.sort(key=lambda item: -item[4])
+    return stable
 
 
 def _load_yolo():
@@ -259,10 +261,12 @@ def record_real_object_demo(
     last_ts_ms = -1
     frame_counter = 0
 
-    # Anchor initial resting position of target object to detect grasp via real displacement!
+    # Anchor initial resting position + EMA smoother for rock-steady tracking (zero jitter!)
     anchor_samples: list[tuple[float, float]] = []
     anchor_uv: tuple[float, float] | None = None
     prev_obj_uv: tuple[float, float] | None = None
+    smooth_uv: tuple[float, float] | None = None
+    smooth_box: np.ndarray | None = None
     still_frames_after_move = 0
     ever_gripped = False
 
@@ -310,8 +314,8 @@ def record_real_object_demo(
                 hand_uv = (hu, hv)
                 hand_px = (hcx, hcy)
 
-            # 2) YOLO11 Real-Object Detection on GPU (keep ALL tabletop objects!)
-            res = model(frame, conf=0.22, verbose=False)[0]
+            # 2) YOLO11 Real-Object Detection on GPU (filtered by confidence & tabletop box size to stop artifacts!)
+            res = model(frame, conf=0.28, iou=0.50, verbose=False)[0]
             pick_candidates: list[tuple[float, float, float, float, tuple[int, int, int, int]]] = []
 
             for box in res.boxes:
@@ -320,6 +324,11 @@ def record_real_object_demo(
                 if cls_name in IGNORE_BG_CLASSES:
                     continue
                 x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                area_ratio = ((x2 - x1) * (y2 - y1)) / float(w * h)
+                # Drop tiny pixel noise (<1.0%) and huge background/monitor edges (>42%)
+                if area_ratio < 0.010 or area_ratio > 0.42:
+                    continue
+
                 u = (x1 + x2) / (2.0 * w)
                 v = (y1 + y2) / (2.0 * h)
                 bh_norm = (y2 - y1) / float(h)
@@ -332,7 +341,7 @@ def record_real_object_demo(
                     all_scene_samples.append((cls_name, u, v, bh_norm))
                     cv2.rectangle(frame, (x1, y1), (x2, y2), (60, 220, 95), 3)
                     cv2.putText(frame, f"DEST: {cls_name} {conf:.2f}", (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (60, 220, 95), 2)
-                else:
+                elif conf >= 0.42 or cls_name in intent.avoid_classes:
                     all_scene_samples.append((cls_name, u, v, bh_norm))
                     cv2.rectangle(frame, (x1, y1), (x2, y2), (50, 60, 240), 2)
                     cv2.putText(frame, f"OBJ: {cls_name} {conf:.2f}", (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (50, 60, 240), 2)
@@ -344,17 +353,33 @@ def record_real_object_demo(
             grasp_reason = "OPEN"
 
             if pick_candidates:
-                if target_track:
-                    _, pu, pv, _, _ = target_track[-1]
+                if smooth_uv is not None:
+                    pu, pv = smooth_uv
                     chosen = min(pick_candidates, key=lambda c: math.hypot(c[1] - pu, c[2] - pv))
                 else:
                     chosen = max(pick_candidates, key=lambda c: c[0])
-                conf, u, v, bh_norm, (x1, y1, x2, y2) = chosen
+                conf, raw_u, raw_v, bh_norm, raw_box = chosen
 
-                # Establish resting anchor from the first 3 detections of the object
+                # Reject impossible single-frame teleport jumps (>35% of frame in 1 frame)
+                if smooth_uv is not None and math.hypot(raw_u - smooth_uv[0], raw_v - smooth_uv[1]) > 0.35:
+                    u, v = smooth_uv
+                    x1, y1, x2, y2 = map(int, smooth_box.tolist()) if smooth_box is not None else raw_box
+                else:
+                    # EMA temporal smoothing -> silky-smooth box & trajectory!
+                    alpha = 0.38
+                    if smooth_uv is None:
+                        smooth_uv = (raw_u, raw_v)
+                        smooth_box = np.array(raw_box, dtype=np.float64)
+                    else:
+                        smooth_uv = (alpha * raw_u + (1 - alpha) * smooth_uv[0], alpha * raw_v + (1 - alpha) * smooth_uv[1])
+                        smooth_box = alpha * np.array(raw_box, dtype=np.float64) + (1 - alpha) * smooth_box
+                    u, v = smooth_uv
+                    x1, y1, x2, y2 = map(int, smooth_box.tolist())
+
+                # Establish resting anchor from the first 4 stable detections of the object
                 if anchor_uv is None:
                     anchor_samples.append((u, v))
-                    if len(anchor_samples) >= 3:
+                    if len(anchor_samples) >= 4:
                         anchor_uv = (
                             float(np.median([p[0] for p in anchor_samples])),
                             float(np.median([p[1] for p in anchor_samples])),
@@ -492,6 +517,16 @@ def record_real_object_demo(
         dest_id = "dest_drop_zone"
         dest_label = "Demonstrated Drop Zone"
 
+    # Match destination color to prompt if user named a color (e.g. "red book")
+    p_low = prompt.lower()
+    dest_color = ROLE_COLORS_RGB["tray"]
+    if any(w in p_low for w in ("red", "rosso", "rossa")):
+        dest_color = (0.80, 0.16, 0.16)
+    elif any(w in p_low for w in ("blue", "blu")):
+        dest_color = (0.16, 0.40, 0.85)
+    elif any(w in p_low for w in ("yellow", "giallo", "gialla")):
+        dest_color = (0.92, 0.74, 0.14)
+
     pick_id = f"real_{intent.pick_class.replace(' ', '_')}"
     scene_objects: list[WorkspaceObject] = [
         WorkspaceObject(
@@ -516,25 +551,27 @@ def record_real_object_demo(
             z=0.025,
             radius=0.075,
             height=0.03,
-            color_rgb=ROLE_COLORS_RGB["tray"],
+            color_rgb=dest_color,
             mesh_kind=intent.place_class or "tray",
         ),
     ]
 
     detected_summary = [f"PICK: {intent.pick_class} ({start_x:.2f}, {start_y:.2f})", f"DEST: {dest_label} ({end_x:.2f}, {end_y:.2f})"]
 
-    # Add EVERY distinct real object instance detected on the desk into the 3D MuJoCo scene!
-    clustered = _cluster_detections(all_scene_samples, merge_radius=0.11)
+    # Add only STABLE distinct real object instances (>=6 frames, top 3 obstacles) -> zero flicker artifacts!
+    clustered = _cluster_detections(all_scene_samples, merge_radius=0.12, min_frames=6)
     obs_counter = 0
     for cls_name, ou, ov, oh_norm, count in clustered:
+        if obs_counter >= 3:
+            break
         ox, oy, _ = _uv_to_bench_xyz(ou, ov)
         # Skip the primary picked object itself (already added at start_x, start_y) and its moved end spot
         if cls_name == intent.pick_class and (
-            math.hypot(ox - start_x, oy - start_y) < 0.09 or math.hypot(ox - end_x, oy - end_y) < 0.09
+            math.hypot(ox - start_x, oy - start_y) < 0.10 or math.hypot(ox - end_x, oy - end_y) < 0.10
         ):
             continue
         # Skip primary destination object (already added as tray at end_x, end_y)
-        if intent.place_class and cls_name == intent.place_class and math.hypot(ox - end_x, oy - end_y) < 0.09:
+        if intent.place_class and cls_name == intent.place_class and math.hypot(ox - end_x, oy - end_y) < 0.10:
             continue
 
         obs_counter += 1
