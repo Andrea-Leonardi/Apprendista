@@ -1,7 +1,14 @@
-# Secrets
+# Secrets (NEVER commit .env)
 .env
 .env.*
 !.env.example
+
+# Generated recordings & runtime media
+outputs/
+*.mp4
+*.mov
+*.avi
+*.webm
 
 # Dependencies & build
 node_modules/
