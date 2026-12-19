@@ -62,6 +62,7 @@ def _ensure_adb_tunnel() -> tuple[bool, str]:
     if not ADB_EXE.exists():
         return False, "adb.exe not found"
     try:
+        subprocess.run([str(ADB_EXE), "start-server"], capture_output=True, text=True, timeout=6)
         res = subprocess.run(
             [str(ADB_EXE), "forward", "tcp:8080", "tcp:8080"],
             capture_output=True,
@@ -112,7 +113,7 @@ with tab_demo:
         if input_mode == "Prompt + Real Objects (YOLO11 -> 3D KUKA)":
             prompt_txt = st.text_input(
                 "Spoken / Text Prompt (EN or IT)",
-                value="Pick up the bottle and move it to the cup avoiding the cell phone",
+                value="pick up the cup and move it on the red book",
                 key="yolo_prompt",
             )
             parsed = parse_prompt_for_objects(prompt_txt)
