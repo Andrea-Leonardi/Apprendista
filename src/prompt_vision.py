@@ -67,8 +67,12 @@ OBJECT_SYNONYMS: dict[str, str] = {
     "forbici": "scissors",
     "remote": "remote",
     "telecomando": "remote",
-    "pen": "remote",
-    "penna": "remote",
+    "highlighter": "highlighter",
+    "higlighter": "highlighter",
+    "evidenziatore": "highlighter",
+    "marker": "highlighter",
+    "pen": "highlighter",
+    "penna": "highlighter",
     "apple": "apple",
     "mela": "apple",
     "banana": "banana",
@@ -96,45 +100,70 @@ ROLE_COLORS_RGB: dict[str, tuple[float, float, float]] = {
 class PromptIntent:
     raw_prompt: str
     pick_class: str
+    pick_color: str | None = None   # e.g. 'yellow', 'green', 'pink', 'orange', 'blue', 'red'
     place_class: str | None = None
-    place_color: str | None = None  # 'red', 'blue', 'green', 'yellow' when named in prompt
+    place_color: str | None = None
     avoid_classes: list[str] = field(default_factory=list)
     fragile: bool = False
     parser_source: str = "offline_nlp"
 
 
+COLOR_RGB_MAP: dict[str, tuple[float, float, float]] = {
+    "red": (0.82, 0.16, 0.16),
+    "blue": (0.16, 0.44, 0.90),
+    "green": (0.20, 0.84, 0.28),
+    "yellow": (0.96, 0.88, 0.12),
+    "pink": (0.95, 0.24, 0.62),
+    "orange": (0.98, 0.50, 0.08),
+}
+
+
 def _extract_color_hint(text: str) -> str | None:
     t = text.lower()
-    if any(w in t for w in ("red", "rosso", "rossa")):
-        return "red"
-    if any(w in t for w in ("blue", "blu")):
-        return "blue"
-    if any(w in t for w in ("green", "verde")):
-        return "green"
     if any(w in t for w in ("yellow", "giallo", "gialla")):
         return "yellow"
+    if any(w in t for w in ("pink", "rosa", "magenta", "fucsia")):
+        return "pink"
+    if any(w in t for w in ("orange", "arancio", "arancione")):
+        return "orange"
+    if any(w in t for w in ("green", "verde")):
+        return "green"
+    if any(w in t for w in ("blue", "blu", "azzurr")):
+        return "blue"
+    if any(w in t for w in ("red", "rosso", "rossa")):
+        return "red"
     return None
 
 
-def _detect_color_blob(frame_bgr: np.ndarray, color_name: str) -> tuple[float, float, float, tuple[int, int, int, int]] | None:
-    """OpenCV HSV color-guided fallback detector for colored tabletop targets (e.g. 'red book')."""
+def _detect_color_blob(
+    frame_bgr: np.ndarray,
+    color_name: str,
+    min_ratio: float = 0.012,
+    max_ratio: float = 0.40,
+    exclude_uv: tuple[float, float] | None = None,
+) -> tuple[float, float, float, tuple[int, int, int, int]] | None:
+    """OpenCV HSV color-guided detector for colored targets (e.g. 'red book', 'yellow highlighter')."""
     h, w = frame_bgr.shape[:2]
     hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
 
     if color_name == "red":
-        m1 = cv2.inRange(hsv, np.array([0, 95, 60]), np.array([11, 255, 255]))
-        m2 = cv2.inRange(hsv, np.array([166, 95, 60]), np.array([180, 255, 255]))
+        m1 = cv2.inRange(hsv, np.array([0, 95, 60]), np.array([10, 255, 255]))
+        m2 = cv2.inRange(hsv, np.array([168, 95, 60]), np.array([180, 255, 255]))
         mask = cv2.bitwise_or(m1, m2)
-    elif color_name == "blue":
-        mask = cv2.inRange(hsv, np.array([98, 90, 55]), np.array([132, 255, 255]))
-    elif color_name == "green":
-        mask = cv2.inRange(hsv, np.array([38, 75, 55]), np.array([86, 255, 255]))
+    elif color_name == "orange":
+        mask = cv2.inRange(hsv, np.array([10, 120, 90]), np.array([22, 255, 255]))
     elif color_name == "yellow":
-        mask = cv2.inRange(hsv, np.array([18, 95, 75]), np.array([36, 255, 255]))
+        mask = cv2.inRange(hsv, np.array([20, 95, 95]), np.array([38, 255, 255]))
+    elif color_name == "green":
+        mask = cv2.inRange(hsv, np.array([38, 80, 65]), np.array([86, 255, 255]))
+    elif color_name == "blue":
+        mask = cv2.inRange(hsv, np.array([96, 90, 55]), np.array([134, 255, 255]))
+    elif color_name == "pink":
+        mask = cv2.inRange(hsv, np.array([140, 80, 80]), np.array([170, 255, 255]))
     else:
         return None
 
-    kernel = np.ones((7, 7), np.uint8)
+    kernel = np.ones((5, 5), np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
 
@@ -148,13 +177,31 @@ def _detect_color_blob(frame_bgr: np.ndarray, color_name: str) -> tuple[float, f
     for cnt in contours:
         area = cv2.contourArea(cnt)
         ratio = area / frame_area
-        if 0.012 <= ratio <= 0.40 and area > best_area:
+        if min_ratio <= ratio <= max_ratio and area > best_area:
             x, y, bw, bh = cv2.boundingRect(cnt)
-            best_area = area
             u = (x + bw * 0.5) / float(w)
             v = (y + bh * 0.5) / float(h)
+            if exclude_uv is not None and math.hypot(u - exclude_uv[0], v - exclude_uv[1]) < 0.08:
+                continue
+            best_area = area
             best = (u, v, bh / float(h), (x, y, x + bw, y + bh))
     return best
+
+
+def _detect_any_highlighter(
+    frame_bgr: np.ndarray,
+    preferred_color: str | None = None,
+    avoid_color: str | None = None,
+) -> tuple[float, float, float, tuple[int, int, int, int], str] | None:
+    """Detect a fluorescent/colored highlighter (smaller min_ratio than a book!)."""
+    search_order = [preferred_color] if preferred_color else ["yellow", "green", "pink", "orange", "blue"]
+    for col in search_order:
+        if not col or (preferred_color is None and col == avoid_color):
+            continue
+        blob = _detect_color_blob(frame_bgr, col, min_ratio=0.0025, max_ratio=0.14)
+        if blob is not None:
+            return (*blob, col)
+    return None
 
 
 def parse_prompt_for_objects(prompt: str) -> PromptIntent:
@@ -229,11 +276,20 @@ def parse_prompt_for_objects(prompt: str) -> PromptIntent:
         elif cls_name not in avoid_classes:
             avoid_classes.append(cls_name)
 
+    # Split prompt around move/place verbs so pick_color and place_color don't collide!
+    split_idx = len(text)
+    for sep in (" and move", " move ", " on the ", " onto ", " to the ", " in the ", " su ", " sul ", " sulla ", " vicino "):
+        p = text.find(sep)
+        if p != -1 and p < split_idx:
+            split_idx = p
+    pick_color = _extract_color_hint(text[:split_idx])
+    place_color = _extract_color_hint(text[split_idx:]) if split_idx < len(text) else None
+
     fragile = any(w in text for w in ("fragil", "vetro", "glass", "vial", "fial", "piano", "slow", "gentle"))
-    place_color = _extract_color_hint(text)
     return PromptIntent(
         raw_prompt=prompt,
         pick_class=pick_class,
+        pick_color=pick_color,
         place_class=place_class,
         place_color=place_color,
         avoid_classes=avoid_classes,
@@ -405,7 +461,24 @@ def record_real_object_demo(
                     cv2.rectangle(frame, (x1, y1), (x2, y2), (50, 60, 240), 2)
                     cv2.putText(frame, f"OBJ: {cls_name} {conf:.2f}", (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (50, 60, 240), 2)
 
-            # 2b) Prompt-Guided HSV Color Fallback (e.g. catches a flat 'red book' even if YOLO misses it!)
+            # 2b) Prompt-Guided HSV Color Fallback for PICK target (e.g. fluorescent highlighter or colored object!)
+            if not pick_candidates and (intent.pick_class == "highlighter" or intent.pick_color):
+                if intent.pick_class == "highlighter":
+                    hl = _detect_any_highlighter(frame, preferred_color=intent.pick_color, avoid_color=intent.place_color)
+                    if hl is not None:
+                        hu2, hv2, hh2, hbox, detected_hl_col = hl
+                        if intent.pick_color is None:
+                            intent.pick_color = detected_hl_col
+                        pick_candidates.append((0.88, hu2, hv2, hh2, hbox))
+                        all_scene_samples.append((intent.pick_class, hu2, hv2, hh2))
+                elif intent.pick_color:
+                    pb = _detect_color_blob(frame, intent.pick_color, min_ratio=0.004, max_ratio=0.25)
+                    if pb is not None:
+                        pu2, pv2, ph2, pbox = pb
+                        pick_candidates.append((0.85, pu2, pv2, ph2, pbox))
+                        all_scene_samples.append((intent.pick_class, pu2, pv2, ph2))
+
+            # 2c) Prompt-Guided HSV Color Fallback for DEST target (e.g. catches a flat 'red book'!)
             if not dest_found_this_frame and intent.place_color:
                 blob = _detect_color_blob(frame, intent.place_color)
                 if blob is not None:
@@ -595,21 +668,17 @@ def record_real_object_demo(
         dest_id = "dest_drop_zone"
         dest_label = "Demonstrated Drop Zone"
 
-    # Match destination color to prompt if user named a color (e.g. "red book")
-    p_low = prompt.lower()
-    dest_color = ROLE_COLORS_RGB["tray"]
-    if any(w in p_low for w in ("red", "rosso", "rossa")):
-        dest_color = (0.80, 0.16, 0.16)
-    elif any(w in p_low for w in ("blue", "blu")):
-        dest_color = (0.16, 0.40, 0.85)
-    elif any(w in p_low for w in ("yellow", "giallo", "gialla")):
-        dest_color = (0.92, 0.74, 0.14)
+    # Match pick & destination colors to prompt / detected highlighter color
+    pick_color_rgb = COLOR_RGB_MAP.get(intent.pick_color or "", ROLE_COLORS_RGB["pickable"])
+    if intent.pick_class == "highlighter" and not intent.pick_color:
+        pick_color_rgb = COLOR_RGB_MAP["yellow"]
+    dest_color = COLOR_RGB_MAP.get(intent.place_color or "", ROLE_COLORS_RGB["tray"])
 
     pick_id = f"real_{intent.pick_class.replace(' ', '_')}"
     scene_objects: list[WorkspaceObject] = [
         WorkspaceObject(
             id=pick_id,
-            label=f"Detected {intent.pick_class.title()}",
+            label=f"Detected {(intent.pick_color + ' ') if intent.pick_color else ''}{intent.pick_class.title()}",
             role="pickable",
             x=start_x,
             y=start_y,
@@ -617,7 +686,7 @@ def record_real_object_demo(
             radius=0.036,
             height=0.11,
             fragile=intent.fragile,
-            color_rgb=ROLE_COLORS_RGB["pickable"],
+            color_rgb=pick_color_rgb,
             mesh_kind=intent.pick_class,
         ),
         WorkspaceObject(

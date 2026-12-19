@@ -16,6 +16,8 @@ def _infer_kind(o: WorkspaceObject) -> str:
         return o.mesh_kind.lower().strip()
     txt = f"{o.id} {o.label}".lower()
     for key in (
+        "highlighter",
+        "marker",
         "bottle",
         "cup",
         "cell phone",
@@ -52,6 +54,16 @@ def render_object_geoms_xml(o: WorkspaceObject, prefix: str = "", include_collis
         col_geom = (
             f'      <geom name="obs_{o.id}" type="cylinder" pos="0 0 0" '
             f'size="{o.radius:.3f} {o.height * 0.5:.3f}" rgba="1 0 0 0" contype="1" conaffinity="1"/>\n'
+        )
+
+    if kind in ("highlighter", "marker"):
+        # 3D chisel-tip fluorescent highlighter lying/standing with black cap
+        cr, cg, cb = o.color_rgb
+        return col_geom + (
+            f'      <geom name="{name_base}_body" type="box" pos="0 0 0" size="0.011 0.048 0.008" '
+            f'rgba="{cr:.2f} {cg:.2f} {cb:.2f} 1" contype="0" conaffinity="0"/>\n'
+            f'      <geom name="{name_base}_cap" type="box" pos="0 0.056 0" size="0.0115 0.014 0.0085" '
+            f'rgba="0.14 0.16 0.20 1" contype="0" conaffinity="0"/>'
         )
 
     if kind in ("bottle",):
