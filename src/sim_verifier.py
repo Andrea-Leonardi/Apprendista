@@ -20,6 +20,7 @@ import imageio.v2 as imageio
 import mujoco
 import numpy as np
 
+from .object_library import render_object_geoms_xml
 from .schema import ProgramStep, RobotProgram, SimCheckResult, SimViolation, WorkspaceScene
 
 MESH_DIR = Path(__file__).resolve().parent.parent / "models" / "kuka_lbr_iisy3_r760"
@@ -31,48 +32,24 @@ def build_kuka_cell_mjcf(scene: WorkspaceScene, pick_obj_id: str | None = None) 
     col_dir = (MESH_DIR / "collision").as_posix()
     has_meshes = (MESH_DIR / "visual" / "base_link.stl").exists()
 
-    # Scene objects (excluding the actively picked object which becomes a movable mocap body!)
+    # Scene objects rendered from our 3D Procedural Asset Library (bottle, cup, cell phone, vial, steel bracket, tray...)
     pick_obj = next((o for o in scene.objects if o.id == pick_obj_id), None)
-    obj_geoms = []
+    obj_bodies = []
     for o in scene.objects:
         if pick_obj is not None and o.id == pick_obj.id:
             continue
-        r, g, b = o.color_rgb
-        if o.role == "obstacle":
-            obj_geoms.append(
-                f'    <geom name="obs_{o.id}" type="cylinder" pos="{o.x:.3f} {o.y:.3f} {o.z:.3f}" '
-                f'size="{o.radius:.3f} {o.height * 0.5:.3f}" rgba="{r:.2f} {g:.2f} {b:.2f} 1" '
-                f'contype="1" conaffinity="1"/>'
-            )
-        elif o.role == "human_zone":
-            obj_geoms.append(
-                f'    <geom name="hzone_{o.id}" type="cylinder" pos="{o.x:.3f} {o.y:.3f} 0.004" '
-                f'size="{o.radius:.3f} 0.004" rgba="{r:.2f} {g:.2f} {b:.2f} 0.45" '
-                f'contype="0" conaffinity="0"/>'
-            )
-        elif o.role == "tray":
-            obj_geoms.append(
-                f'    <geom name="tray_{o.id}" type="box" pos="{o.x:.3f} {o.y:.3f} {o.z:.3f}" '
-                f'size="{o.radius:.3f} {o.radius:.3f} {o.height * 0.5:.3f}" '
-                f'rgba="{r:.2f} {g:.2f} {b:.2f} 0.92" contype="0" conaffinity="0"/>'
-            )
-        else:
-            obj_geoms.append(
-                f'    <geom name="part_{o.id}" type="cylinder" pos="{o.x:.3f} {o.y:.3f} {o.z:.3f}" '
-                f'size="{o.radius * 0.65:.3f} {o.height * 0.5:.3f}" '
-                f'rgba="{r:.2f} {g:.2f} {b:.2f} 1" contype="0" conaffinity="0"/>'
-            )
+        geoms_xml = render_object_geoms_xml(o, prefix="obj_", include_collision=True)
+        obj_bodies.append(f'    <body name="scene_{o.id}" pos="{o.x:.3f} {o.y:.3f} {o.z:.3f}">\n{geoms_xml}\n    </body>')
 
-    objects_xml = "\n".join(obj_geoms)
+    objects_xml = "\n".join(obj_bodies)
 
-    # Movable mocap body for the carried part so the jury sees the cobot physically move it!
+    # Movable mocap body using the EXACT 3D asset of the picked object (e.g. real bottle, vial, bracket!)
     if pick_obj is not None:
-        pr, pg, pb = pick_obj.color_rgb
+        carried_geoms = render_object_geoms_xml(pick_obj, prefix="carried_", include_collision=False)
         carried_xml = (
             f'    <body name="carried_part" mocap="true" pos="{pick_obj.x:.3f} {pick_obj.y:.3f} {pick_obj.z:.3f}">\n'
-            f'      <geom name="carried_geom" type="cylinder" size="{pick_obj.radius * 0.68:.3f} {pick_obj.height * 0.5:.3f}" '
-            f'rgba="{pr:.2f} {pg:.2f} {pb:.2f} 1" contype="0" conaffinity="0"/>\n'
-            f'    </body>'
+            f"{carried_geoms}\n"
+            f"    </body>"
         )
     else:
         carried_xml = (

@@ -20,6 +20,7 @@ class WorkspaceObject(BaseModel):
     height: float = 0.05
     fragile: bool = False
     color_rgb: tuple[float, float, float] = (0.2, 0.5, 0.9)
+    mesh_kind: str = ""  # e.g. 'bottle', 'cup', 'cell phone', 'mouse', 'book', 'vial', 'steel', 'tray'
 
 
 class WorkspaceScene(BaseModel):

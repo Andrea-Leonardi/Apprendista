@@ -372,6 +372,7 @@ def record_real_object_demo(
             height=0.11,
             fragile=intent.fragile,
             color_rgb=ROLE_COLORS_RGB["pickable"],
+            mesh_kind=intent.pick_class,
         ),
         WorkspaceObject(
             id=dest_id,
@@ -383,6 +384,7 @@ def record_real_object_demo(
             radius=0.075,
             height=0.03,
             color_rgb=ROLE_COLORS_RGB["tray"],
+            mesh_kind=intent.place_class or "tray",
         ),
     ]
 
@@ -411,6 +413,7 @@ def record_real_object_demo(
                 radius=0.052,
                 height=est_h,
                 color_rgb=ROLE_COLORS_RGB["obstacle"],
+                mesh_kind=obs_cls,
             )
         )
         detected_summary.append(f"OBSTACLE: {obs_cls} ({ox:.2f}, {oy:.2f}, h={est_h*100:.0f}cm)")
