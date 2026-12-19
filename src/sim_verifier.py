@@ -360,9 +360,10 @@ def verify_program_in_mujoco(
             )
 
         seg_dist = float(np.linalg.norm(target_xyz - prev_xyz))
-        n_sub = 4 if step.op in ("GRASP", "RELEASE") else max(8, int(seg_dist / 0.035))
+        is_stationary = step.op in ("GRASP", "RELEASE", "VERIFY_GRIP", "WAIT")
+        n_sub = 4 if is_stationary else max(8, int(seg_dist / 0.035))
         vel_mps = 0.35 * (step.speed_pct / 100.0)
-        total_time_s += 0.35 if step.op in ("GRASP", "RELEASE") else (seg_dist / max(vel_mps, 0.05))
+        total_time_s += (step.dwell_s or 0.35) if is_stationary else (seg_dist / max(vel_mps, 0.05))
 
         step_fail_msg = ""
 

@@ -278,16 +278,22 @@ def compile_demonstration(
         place_xyz = (chosen_tray.x, chosen_tray.y, chosen_tray.z + chosen_tray.height + 0.03)
         place_label = chosen_tray.id
 
-    # --- 4. Transit clearance ambiguity over obstacle ---
+    # --- 4. Transit clearance & obstacle routing ambiguity ---
     worst_obs, margin_m = _min_obstacle_vertical_margin(demo, obstacles)
+    route_mode = "direct"
     safe_transit_z = max(transit_peak_z, 0.14)
+
     if "clearance_mode" in answers:
         if answers["clearance_mode"] == "auto_lift":
-            safe_transit_z = max(0.32, (worst_obs.z + worst_obs.height * 0.5 + 0.14) if worst_obs else 0.32)
+            safe_transit_z = max(0.34, (worst_obs.z + worst_obs.height * 0.5 + 0.14) if worst_obs else 0.34)
+            route_mode = "lift_over"
+        elif answers["clearance_mode"] == "detour_front":
+            safe_transit_z = max(0.22, transit_peak_z)
+            route_mode = "detour_front"
         else:
             safe_transit_z = max(0.08, transit_peak_z)
+            route_mode = "direct"
     elif worst_obs is not None and 0.0 <= margin_m < 0.08:
-        # Borderline low clearance (not a direct collision, but ambiguous safety margin!)
         ambiguities.append(
             AmbiguityIssue(
                 id="clearance_mode",
@@ -295,58 +301,171 @@ def compile_demonstration(
                 confidence=0.62,
                 threshold=confidence_threshold,
                 question=(
-                    f"Your hand passed only {margin_m * 100:.1f} cm above '{worst_obs.label}'. "
-                    "Add automatic +15 cm safe lift clearance?"
+                    f"Your path passed only {margin_m * 100:.1f} cm above '{worst_obs.label}'. "
+                    "How should the cobot clear this obstacle?"
                 ),
                 options=[
-                    "Yes — add +15 cm safe transit lift (Recommended)",
-                    "No — keep demonstrated transit height",
+                    "Lift vertically +15 cm over the obstacle (Recommended)",
+                    "Route around the obstacle laterally (+2 waypoint detour)",
+                    "Keep demonstrated transit height (risky)",
                 ],
-                option_values=["auto_lift", "keep_raw"],
-                candidates_debug={"auto_lift": 0.62, "keep_raw": 0.38},
+                option_values=["auto_lift", "detour_front", "keep_raw"],
+                candidates_debug={"auto_lift": 0.62, "detour_front": 0.25, "keep_raw": 0.13},
+            )
+        )
+    elif demo.source == "webcam" and worst_obs is not None:
+        # On live camera demos with a real obstacle, always confirm obstacle clearing strategy!
+        ambiguities.append(
+            AmbiguityIssue(
+                id="clearance_mode",
+                kind="OBSTACLE_STRATEGY",
+                confidence=0.64,
+                threshold=confidence_threshold,
+                question=f"Real obstacle '{worst_obs.label}' detected along the bench. How should the KUKA arm avoid it?",
+                options=[
+                    "Lift high over the obstacle (+15 cm clearance, Recommended)",
+                    "Detour laterally around the obstacle (+2 MOVE_VIA waypoints)",
+                    "Follow raw demonstrated height",
+                ],
+                option_values=["auto_lift", "detour_front", "keep_raw"],
+                candidates_debug={"auto_lift": 0.64, "detour_front": 0.26, "keep_raw": 0.10},
             )
         )
 
-    # --- 5. Fragile part speed check ---
+    # --- 5. Fragile / grip speed check ---
     is_fragile = bool(chosen_pick and chosen_pick.fragile)
     speed_mentioned = any(w in instr_lower for w in ("slow", "gentle", "fast", "piano", "veloce", "30%", "fragil"))
     if "speed_mode" in answers:
-        speed_pct = 30 if answers["speed_mode"] == "slow_30" else 80
-    elif is_fragile and not speed_mentioned:
-        speed_pct = 30
+        speed_pct = 30 if answers["speed_mode"] == "slow_30" else 75
+    elif (is_fragile or demo.source == "webcam") and not speed_mentioned:
+        speed_pct = 30 if is_fragile else 60
         ambiguities.append(
             AmbiguityIssue(
                 id="speed_mode",
                 kind="FRAGILE_SPEED_UNSPECIFIED",
                 confidence=0.55,
                 threshold=confidence_threshold,
-                question=f"'{chosen_pick.label}' is marked fragile. Which cobot speed should we compile?",
-                options=["30% Collaborative / Fragile Speed (Recommended)", "80% Standard Cycle Speed"],
-                option_values=["slow_30", "std_80"],
-                candidates_debug={"slow_30": 0.55, "std_80": 0.45},
+                question=f"Grip force & cycle speed for '{pick_label}' were not specified. Which profile should we compile?",
+                options=[
+                    "30% Collaborative / Gentle Grip + Grip Verify (Recommended for fragile parts)",
+                    "75% Standard Industrial Cycle Speed",
+                ],
+                option_values=["slow_30", "std_75"],
+                candidates_debug={"slow_30": 0.55, "std_75": 0.45},
             )
         )
     else:
-        speed_pct = 30 if (is_fragile or "slow" in instr_lower or "piano" in instr_lower) else 70
+        speed_pct = 30 if (is_fragile or "slow" in instr_lower or "piano" in instr_lower or "gentle" in instr_lower) else 70
 
-    # Build the readable program (even if ambiguities exist, we keep it gated when ambiguities is non-empty)
+    # --- 6. Release dwell / stabilization & Batch Loop (triggered on live demos for thorough shop-floor sign-off!) ---
+    add_stabilize_wait = False
+    batch_loop = False
+    if demo.source == "webcam":
+        if "release_dwell" not in answers:
+            ambiguities.append(
+                AmbiguityIssue(
+                    id="release_dwell",
+                    kind="RELEASE_DWELL_UNSPECIFIED",
+                    confidence=0.58,
+                    threshold=confidence_threshold,
+                    question=f"Before opening the gripper at '{place_label}', should the cobot pause 0.5 s to stabilize?",
+                    options=[
+                        "Yes — add WAIT(0.5s) before release (prevents tipping)",
+                        "No — release immediately on arrival (faster cycle)",
+                    ],
+                    option_values=["wait_05", "no_wait"],
+                    candidates_debug={"wait_05": 0.58, "no_wait": 0.42},
+                )
+            )
+        else:
+            add_stabilize_wait = answers["release_dwell"] == "wait_05"
+
+        if "cycle_mode" not in answers:
+            ambiguities.append(
+                AmbiguityIssue(
+                    id="cycle_mode",
+                    kind="CYCLE_MODE_UNSPECIFIED",
+                    confidence=0.52,
+                    threshold=confidence_threshold,
+                    question="How should this KUKA program execute on the line?",
+                    options=[
+                        "Single verified run & return to HOME",
+                        "Continuous batch loop (repeat until stop signal)",
+                    ],
+                    option_values=["single", "batch_loop"],
+                    candidates_debug={"single": 0.52, "batch_loop": 0.48},
+                )
+            )
+        else:
+            batch_loop = answers["cycle_mode"] == "batch_loop"
+
+    # --- 7. Dynamic Variable-Length Program Synthesis (number of steps adapts to actual task!) ---
     approach_z = max(pick_xyz[2] + 0.12, safe_transit_z)
     place_above_z = max(place_xyz[2] + 0.12, safe_transit_z)
     mid_x = 0.5 * (pick_xyz[0] + place_xyz[0])
     mid_y = 0.5 * (pick_xyz[1] + place_xyz[1])
 
-    steps = [
-        ProgramStep(line_no=1, op="HOME", target_name="HOME", xyz=(0.35, 0.0, 0.42), speed_pct=60, gripper="OPEN", comment="Safe start pose"),
-        ProgramStep(line_no=2, op="APPROACH", target_name=pick_label, xyz=(pick_xyz[0], pick_xyz[1], approach_z), speed_pct=speed_pct, gripper="OPEN", comment="Align above part"),
-        ProgramStep(line_no=3, op="MOVE_DOWN", target_name=pick_label, xyz=pick_xyz, speed_pct=max(20, speed_pct // 2), gripper="OPEN", comment="Linear descent"),
-        ProgramStep(line_no=4, op="GRASP", target_name=pick_label, xyz=pick_xyz, speed_pct=20, gripper="CLOSE", comment="Close Zimmer parallel gripper"),
-        ProgramStep(line_no=5, op="LIFT", target_name=pick_label, xyz=(pick_xyz[0], pick_xyz[1], safe_transit_z), speed_pct=speed_pct, gripper="CLOSE", comment="Retract vertically"),
-        ProgramStep(line_no=6, op="MOVE_SAFE", target_name="TRANSIT_MID", xyz=(mid_x, mid_y, safe_transit_z), speed_pct=speed_pct, gripper="CLOSE", comment="Transit across workcell"),
-        ProgramStep(line_no=7, op="APPROACH", target_name=place_label, xyz=(place_xyz[0], place_xyz[1], place_above_z), speed_pct=speed_pct, gripper="CLOSE", comment="Align above destination"),
-        ProgramStep(line_no=8, op="PLACE", target_name=place_label, xyz=place_xyz, speed_pct=max(20, speed_pct // 2), gripper="CLOSE", comment="Linear placement"),
-        ProgramStep(line_no=9, op="RELEASE", target_name=place_label, xyz=place_xyz, speed_pct=20, gripper="OPEN", comment="Release part"),
-        ProgramStep(line_no=10, op="HOME", target_name="HOME", xyz=(0.35, 0.0, 0.42), speed_pct=60, gripper="OPEN", comment="Return to safe home"),
-    ]
+    steps: list[ProgramStep] = []
+
+    def add_step(
+        op: str,
+        target_name: str,
+        xyz: tuple[float, float, float],
+        vel: int,
+        gripper: str = "KEEP",
+        dwell_s: float = 0.0,
+        comment: str = "",
+    ) -> None:
+        steps.append(
+            ProgramStep(
+                line_no=len(steps) + 1,
+                op=op,  # type: ignore[arg-type]
+                target_name=target_name,
+                xyz=(round(xyz[0], 3), round(xyz[1], 3), round(xyz[2], 3)),
+                speed_pct=vel,
+                gripper=gripper,  # type: ignore[arg-type]
+                dwell_s=dwell_s,
+                comment=comment,
+            )
+        )
+
+    add_step("HOME", "HOME", (0.35, 0.0, 0.42), 60, "OPEN", comment="Safe start pose")
+    add_step("APPROACH", pick_label, (pick_xyz[0], pick_xyz[1], approach_z), speed_pct, "OPEN", comment="Align above pick target")
+    add_step("MOVE_DOWN", pick_label, pick_xyz, max(20, speed_pct // 2), "OPEN", comment="Linear descent to part")
+    add_step("GRASP", pick_label, pick_xyz, 20, "CLOSE", comment="Close Zimmer parallel gripper")
+
+    # Add grip verification step for fragile parts or collaborative 30% mode
+    if is_fragile or answers.get("speed_mode") == "slow_30":
+        add_step("VERIFY_GRIP", pick_label, pick_xyz, 20, "CLOSE", comment="Confirm part grasped via stroke/torque")
+
+    add_step("LIFT", pick_label, (pick_xyz[0], pick_xyz[1], safe_transit_z), speed_pct, "CLOSE", comment="Retract vertically")
+
+    # Dynamic transit segment: detour laterally, lift over obstacle, extract extra demonstrated turns, or direct!
+    if route_mode == "detour_front" and worst_obs is not None:
+        detour_x = max(0.24, worst_obs.x - 0.16)
+        add_step("MOVE_VIA", "DETOUR_ENTRY", (detour_x, pick_xyz[1] * 0.5, safe_transit_z), speed_pct, "CLOSE", comment="Lateral detour around obstacle (entry)")
+        add_step("MOVE_VIA", "DETOUR_EXIT", (detour_x, place_xyz[1] * 0.5, safe_transit_z), speed_pct, "CLOSE", comment="Lateral detour around obstacle (exit)")
+    elif worst_obs is not None or math.hypot(place_xyz[0] - pick_xyz[0], place_xyz[1] - pick_xyz[1]) > 0.25:
+        add_step("MOVE_SAFE", "TRANSIT_MID", (mid_x, mid_y, safe_transit_z), speed_pct, "CLOSE", comment="Clear obstacle across workcell")
+    else:
+        # Short direct unobstructed hop -> skip unnecessary mid transit waypoint!
+        pass
+
+    # If the live user made a multi-bend trajectory with an intentional mid-air stop, keep 1 extra VIA waypoint
+    if demo.source == "webcam" and len(demo.waypoints) >= 12 and route_mode != "detour_front":
+        q3_wp = demo.waypoints[len(demo.waypoints) * 2 // 3]
+        if abs(q3_wp.z - safe_transit_z) > 0.06 and q3_wp.z > 0.16:
+            add_step("MOVE_VIA", "USER_VIA_PT", (q3_wp.x, q3_wp.y, max(q3_wp.z, safe_transit_z)), speed_pct, "CLOSE", comment="Preserved operator intermediate bend")
+
+    add_step("APPROACH", place_label, (place_xyz[0], place_xyz[1], place_above_z), speed_pct, "CLOSE", comment="Align above destination")
+    add_step("PLACE", place_label, place_xyz, max(20, speed_pct // 2), "CLOSE", comment="Linear placement")
+
+    if add_stabilize_wait:
+        add_step("WAIT", place_label, place_xyz, 20, "CLOSE", dwell_s=0.5, comment="Stabilize part before release")
+
+    add_step("RELEASE", place_label, place_xyz, 20, "OPEN", comment="Release part cleanly")
+    if not batch_loop:
+        add_step("HOME", "HOME", (0.35, 0.0, 0.42), 60, "OPEN", comment="Return to safe home")
 
     program = RobotProgram(
         program_name=f"job_{demo.demo_id}",
@@ -354,6 +473,7 @@ def compile_demonstration(
         place_tray=place_label,
         speed_pct=speed_pct,
         safe_transit_z=round(safe_transit_z, 3),
+        batch_loop=batch_loop,
         steps=steps,
         resolved_answers=dict(answers),
     )

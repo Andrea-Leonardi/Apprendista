@@ -21,10 +21,17 @@ from pathlib import Path
 
 import cv2
 import imageio.v2 as imageio
+import mediapipe as mp
+from mediapipe.tasks.python import vision as mp_vision
 import numpy as np
 
 from .schema import DemoTrajectory, HandWaypoint, WorkspaceObject, WorkspaceScene
-from .webcam_capture import _LatestFrameReader
+from .webcam_capture import (
+    _LatestFrameReader,
+    _create_hand_landmarker,
+    _detect_pinch,
+    _draw_hand_skeleton,
+)
 
 YOLO_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "yolo11n.pt"
 # Ensure Ultralytics stores config inside repo outputs (avoids permission warnings on Windows)
@@ -208,18 +215,21 @@ def record_real_object_demo(
     """
     intent = parse_prompt_for_objects(prompt)
     model = _load_yolo()
+    landmarker = _create_hand_landmarker(mp_vision.RunningMode.VIDEO)
     reader = _LatestFrameReader(camera_source)
 
     target_track: list[tuple[float, float, float, float]] = []  # (t, u, v, box_h_norm)
+    hand_track: list[tuple[float, float, float, bool]] = []    # (t, u, v, pinch_closed)
     dest_samples: list[tuple[float, float]] = []
     obstacle_samples: dict[str, list[tuple[float, float, float]]] = {}
     multi_target_frames = 0
     frames_rgb: list[np.ndarray] = []
-    trail_px: list[tuple[int, int]] = []
+    trail_px: list[tuple[int, int, bool]] = []
     t0 = time.time()
+    last_ts_ms = -1
     frame_counter = 0
 
-    win_name = f"Apprendista YOLO11 — Move '{intent.pick_class}' (SPACE / q to stop)"
+    win_name = f"Apprendista YOLO11 + Hand 21-pt — Move '{intent.pick_class}' (SPACE / q to stop)"
     cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(win_name, 1120, 720)
     cv2.setWindowProperty(win_name, cv2.WND_PROP_TOPMOST, 1)
@@ -245,8 +255,25 @@ def record_real_object_demo(
                 h, w = frame.shape[:2]
 
             elapsed = time.time() - t0
+            ts_ms = max(last_ts_ms + 1, int(elapsed * 1000.0))
+            last_ts_ms = ts_ms
             frame_counter += 1
 
+            # 1) MediaPipe 21-pt Hand Tracking (live skeleton + pinch GRASP/RELEASE!)
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            h_res = landmarker.detect_for_video(mp_img, ts_ms)
+            hand_pinch = False
+            if h_res.hand_landmarks:
+                lms = h_res.hand_landmarks[0]
+                hand_pinch = _detect_pinch(lms)
+                hu, hv, hcx, hcy = _draw_hand_skeleton(frame, lms, hand_pinch)
+                hand_track.append((elapsed, hu, hv, hand_pinch))
+                trail_px.append((hcx, hcy, hand_pinch))
+                if len(trail_px) > 180:
+                    trail_px = trail_px[-180:]
+
+            # 2) YOLO11 Real-Object Detection on GPU
             res = model(frame, conf=0.30, verbose=False)[0]
             pick_candidates: list[tuple[float, float, float, float, tuple[int, int, int, int]]] = []
 
@@ -275,7 +302,6 @@ def record_real_object_demo(
                 multi_target_frames += 1
 
             if pick_candidates:
-                # Pick closest to previous tracked position (or highest confidence on first detection)
                 if target_track:
                     _, pu, pv, _ = target_track[-1]
                     chosen = min(pick_candidates, key=lambda c: math.hypot(c[1] - pu, c[2] - pv))
@@ -284,24 +310,26 @@ def record_real_object_demo(
                 conf, u, v, bh_norm, (x1, y1, x2, y2) = chosen
                 target_track.append((elapsed, u, v, bh_norm))
                 cx, cy = int(u * w), int(v * h)
-                trail_px.append((cx, cy))
-                if len(trail_px) > 180:
-                    trail_px = trail_px[-180:]
+                if not h_res.hand_landmarks:
+                    trail_px.append((cx, cy, True))
                 cv2.rectangle(frame, (x1, y1), (x2, y2), (240, 140, 30), 3)
                 cv2.putText(frame, f"PICK: {intent.pick_class} {conf:.2f}", (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (240, 140, 30), 2)
                 cv2.circle(frame, (cx, cy), 8, (0, 180, 255), -1)
 
             for i in range(1, len(trail_px)):
-                cv2.line(frame, trail_px[i - 1], trail_px[i], (0, 200, 255), 3)
+                p0, p1 = trail_px[i - 1], trail_px[i]
+                col = (0, 140, 255) if p1[2] else (60, 235, 120)
+                cv2.line(frame, (p0[0], p0[1]), (p1[0], p1[1]), col, 3)
 
             # Top HUD
             cv2.rectangle(frame, (0, 0), (w, 58), (15, 18, 24), -1)
+            h_lbl = "GRASP" if hand_pinch else ("HAND OK" if h_res.hand_landmarks else "NO HAND")
             cv2.putText(
                 frame,
-                f"YOLO11 LIVE {elapsed:.1f}s | Tracking '{intent.pick_class}' (pts={len(target_track)}) | [SPACE / q] STOP",
+                f"YOLO11+HAND {elapsed:.1f}s | {h_lbl} | obj={len(target_track)} hand={len(hand_track)} | [SPACE/q] STOP",
                 (10, 24),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.47,
+                0.45,
                 (80, 235, 120),
                 2,
             )
@@ -324,6 +352,7 @@ def record_real_object_demo(
     finally:
         reader.close()
         cv2.destroyAllWindows()
+        landmarker.close()
 
     out_str = None
     if annotated_out_path is not None and frames_rgb:
@@ -332,22 +361,28 @@ def record_real_object_demo(
         imageio.mimsave(annotated_out_path, frames_rgb, fps=est_fps)
         out_str = str(annotated_out_path)
 
-    if len(target_track) < 4:
+    if len(target_track) < 3 and len(hand_track) < 4:
         raise RuntimeError(
-            f"Could not track '{intent.pick_class}' in enough frames (<4). "
-            "Make sure the object is visible to the camera and matches a YOLO class (e.g. bottle, cup, cell phone, mouse, book)."
+            f"Could not track '{intent.pick_class}' or hand in enough frames. Keep object and hand visible."
         )
 
-    # Convert real object movement into a DemoTrajectory + dynamic 3D MuJoCo WorkspaceScene
+    # Prefer rich hand trajectory (with real pinch GRASP/RELEASE) when available; anchor object positions via YOLO11!
     waypoints: list[HandWaypoint] = []
-    n = len(target_track)
-    for idx, (t_s, u, v, _) in enumerate(target_track):
-        rx, ry, rz = _uv_to_bench_xyz(u, v)
-        # Object is "grasped" during motion between start dwell and end dwell
-        pinch = (0 < idx < n - 1)
-        waypoints.append(HandWaypoint(t=round(t_s, 2), x=rx, y=ry, z=rz, pinch_closed=pinch))
+    if len(hand_track) >= 4:
+        for t_s, u, v, pinched in hand_track:
+            rx, ry, rz = _uv_to_bench_xyz(u, v)
+            waypoints.append(HandWaypoint(t=round(t_s, 2), x=rx, y=ry, z=rz, pinch_closed=pinched))
+    else:
+        n = len(target_track)
+        for idx, (t_s, u, v, _) in enumerate(target_track):
+            rx, ry, rz = _uv_to_bench_xyz(u, v)
+            waypoints.append(HandWaypoint(t=round(t_s, 2), x=rx, y=ry, z=rz, pinch_closed=(0 < idx < n - 1)))
 
-    start_x, start_y, _ = _uv_to_bench_xyz(target_track[0][1], target_track[0][2])
+    if target_track:
+        start_x, start_y, _ = _uv_to_bench_xyz(target_track[0][1], target_track[0][2])
+    else:
+        start_x, start_y = waypoints[0].x, waypoints[0].y
+
     if dest_samples:
         du = float(np.median([p[0] for p in dest_samples]))
         dv = float(np.median([p[1] for p in dest_samples]))
@@ -355,7 +390,7 @@ def record_real_object_demo(
         dest_id = f"dest_{intent.place_class.replace(' ', '_')}" if intent.place_class else "dest_zone"
         dest_label = f"Detected {intent.place_class.title()} Zone" if intent.place_class else "Demonstrated Drop Zone"
     else:
-        end_x, end_y, _ = _uv_to_bench_xyz(target_track[-1][1], target_track[-1][2])
+        end_x, end_y = waypoints[-1].x, waypoints[-1].y
         dest_id = "dest_drop_zone"
         dest_label = "Demonstrated Drop Zone"
 

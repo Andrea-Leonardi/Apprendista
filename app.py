@@ -8,6 +8,7 @@ Run:
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 
 import pandas as pd
 import streamlit as st
@@ -54,6 +55,26 @@ if "detected_summary" not in st.session_state:
     st.session_state.detected_summary = []
 
 
+ADB_EXE = Path(r"C:\Users\leoan\physical-ai-hackathon\adb_tools\platform-tools\adb.exe")
+
+
+def _ensure_adb_tunnel() -> tuple[bool, str]:
+    if not ADB_EXE.exists():
+        return False, "adb.exe not found"
+    try:
+        res = subprocess.run(
+            [str(ADB_EXE), "forward", "tcp:8080", "tcp:8080"],
+            capture_output=True,
+            text=True,
+            timeout=6,
+        )
+        if res.returncode == 0:
+            return True, "USB tunnel active on 127.0.0.1:8080"
+        return False, (res.stderr or res.stdout or "adb forward failed").strip()
+    except Exception as exc:
+        return False, str(exc)
+
+
 def _normalize_cam_source(raw_str: str) -> int | str:
     raw = raw_str.strip()
     if raw.isdigit():
@@ -62,6 +83,8 @@ def _normalize_cam_source(raw_str: str) -> int | str:
         raw = "http://" + raw
     if raw.startswith("http") and raw.count("/") == 2:
         raw = raw + "/video"
+    if "127.0.0.1:8080" in raw or "localhost:8080" in raw:
+        _ensure_adb_tunnel()
     return raw
 
 
@@ -99,9 +122,9 @@ with tab_demo:
             )
             cam_yolo = st.text_input(
                 "Camera index or Tablet IP URL",
-                value="http://172.20.10.3:8080/video",
+                value="http://127.0.0.1:8080/video",
                 key="yolo_cam",
-                help="0 = laptop webcam | or http://<IP>:8080/video (Android IP Webcam)",
+                help="http://127.0.0.1:8080/video (USB ADB tunnel) | 0 = laptop webcam | or http://<IP>:8080/video",
             )
             c1, c2 = st.columns(2)
             y_flip = c1.checkbox("Flip Horizontal", value=True, key="y_flip")
@@ -179,8 +202,8 @@ with tab_demo:
         else:
             cam_src_raw = st.text_input(
                 "Camera index or Phone IP stream URL",
-                value="http://172.20.10.3:8080/video",
-                help="0 = laptop webcam | or http://<IP>:8080/video (IP Webcam)",
+                value="http://127.0.0.1:8080/video",
+                help="http://127.0.0.1:8080/video (USB ADB tunnel) | 0 = laptop webcam | or http://<IP>:8080/video",
             )
             cam_instr = st.text_input("Optional spoken/text hint", value="Move part to the left tray", key="cam_instr")
             c_flip, c_rot = st.columns(2)
