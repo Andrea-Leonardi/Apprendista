@@ -272,10 +272,11 @@ def _draw_sim_hud(
         1,
         cv2.LINE_AA,
     )
+    clr_txt = "Clear" if clearance_cm >= 99.0 else f"{clearance_cm:.1f} cm"
     bottom_line = (
         violation_msg[:84]
         if violation_msg
-        else f"Clearance: {clearance_cm:.1f} cm | Max joint util: {joint_util:.0f}% | Gripper: {step.gripper}"
+        else f"Clearance: {clr_txt} | Max joint util: {joint_util:.0f}% | Gripper: {step.gripper}"
     )
     cv2.putText(
         bgr,
@@ -442,7 +443,7 @@ def verify_program_in_mujoco(
                     step=step,
                     status_ok=(len(violations) == 0),
                     violation_msg=step_fail_msg,
-                    clearance_cm=0.0 if min_clearance_m > 50 else min_clearance_m * 100.0,
+                    clearance_cm=99.9 if min_clearance_m > 50 else min_clearance_m * 100.0,
                     joint_util=max_joint_util,
                 )
                 frames.append(hud_rgb)
@@ -470,7 +471,7 @@ def verify_program_in_mujoco(
     return SimCheckResult(
         passed=(len(violations) == 0),
         violations=violations,
-        min_obstacle_clearance_cm=round(0.0 if min_clearance_m > 50 else min_clearance_m * 100.0, 2),
+        min_obstacle_clearance_cm=round(99.9 if min_clearance_m > 50 else min_clearance_m * 100.0, 2),
         max_joint_util_pct=round(max_joint_util, 1),
         cycle_time_s=round(total_time_s, 2),
         waypoints_checked=waypoints_checked,

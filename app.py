@@ -366,7 +366,10 @@ with tab_demo:
                 )
             st.write("")
             m1, m2, m3 = st.columns(3)
-            m1.metric("Min Clearance", f"{sim_res.min_obstacle_clearance_cm:.1f} cm")
+            m1.metric(
+                "Min Clearance",
+                "Clear (no obs)" if sim_res.min_obstacle_clearance_cm >= 99.0 else f"{sim_res.min_obstacle_clearance_cm:.1f} cm",
+            )
             m2.metric("Max Joint Util", f"{sim_res.max_joint_util_pct:.0f}%")
             m3.metric("Est. Cycle Time", f"{sim_res.cycle_time_s:.1f} s")
 

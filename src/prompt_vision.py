@@ -232,10 +232,18 @@ def parse_prompt_for_objects(prompt: str) -> PromptIntent:
             raw = resp.choices[0].message.content or "{}"
             data = json.loads(raw[raw.find("{") : raw.rfind("}") + 1])
             if data.get("pick_class") in valid_classes:
+                t_low = prompt.lower()
+                s_idx = len(t_low)
+                for sep in (" and move", " move ", " on the ", " onto ", " to the ", " in the ", " su ", " sul ", " sulla ", " vicino "):
+                    p = t_low.find(sep)
+                    if p != -1 and p < s_idx:
+                        s_idx = p
                 return PromptIntent(
                     raw_prompt=prompt,
                     pick_class=data["pick_class"],
+                    pick_color=_extract_color_hint(t_low[:s_idx]),
                     place_class=data.get("place_class") if data.get("place_class") in valid_classes else None,
+                    place_color=_extract_color_hint(t_low[s_idx:]) if s_idx < len(t_low) else None,
                     avoid_classes=[c for c in data.get("avoid_classes", []) if c in valid_classes],
                     fragile=bool(data.get("fragile", False)),
                     parser_source=f"llm:{model}",
@@ -476,7 +484,7 @@ def record_real_object_demo(
 
             # 2c) Prompt-Guided HSV Color Fallback for DEST target (e.g. catches a flat 'red book'!)
             if not dest_found_this_frame and intent.place_color:
-                blob = _detect_color_blob(frame, intent.place_color)
+                blob = _detect_color_blob(frame, intent.place_color, exclude_uv=smooth_uv)
                 if blob is not None:
                     bu, bv, bhn, (bx1, by1, bx2, by2) = blob
                     dest_samples.append((bu, bv))
