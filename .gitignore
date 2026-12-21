@@ -10,6 +10,11 @@ outputs/
 *.avi
 *.webm
 
+# Local installers, decks & personal notes (never commit)
+kuka/
+*.pptx
+Apprendista_Metodi_e_QA.md
+
 # Dependencies & build
 node_modules/
 .venv/
